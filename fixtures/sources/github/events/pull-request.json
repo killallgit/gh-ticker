@@ -1,0 +1,12 @@
+{
+  "id": "500002",
+  "type": "PullRequestEvent",
+  "actor": {"id": 101, "login": "sample-alex"},
+  "repo": {"id": 201, "name": "sample-org/widget-api", "url": "https://api.github.com/repos/sample-org/widget-api"},
+  "payload": {
+    "action": "opened", "number": 42,
+    "pull_request": {"id": 401, "number": 42, "url": "https://api.github.com/repos/sample-org/widget-api/pulls/42", "html_url": "https://github.com/sample-org/widget-api/pull/42", "title": "Fix session expiry", "state": "open", "draft": true, "user": {"id": 101, "login": "sample-alex"}, "labels": [{"id": 601, "name": "bug", "color": "d73a4a"}]}
+  },
+  "public": false,
+  "created_at": "2026-07-17T14:02:00Z"
+}

@@ -1,0 +1,69 @@
+version: '3'
+
+tasks:
+  default:
+    desc: List development and verification commands (no UI)
+    silent: true
+    cmds:
+      - task --list
+
+  setup:
+    desc: Fetch the locked Rust dependencies (network; no UI)
+    cmds:
+      - cargo fetch --locked
+
+  dev:
+    desc: Launch the app UI using saved settings (live GitHub by default)
+    cmds:
+      - cargo run --locked -- {{.CLI_ARGS}}
+
+  dev:mock:
+    desc: Launch offline mocks with a separate saved settings profile
+    cmds:
+      - cargo run --locked -- --mock {{.CLI_ARGS}}
+
+  build:
+    desc: Build without launching the app
+    cmds:
+      - cargo build --locked --offline {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format Rust source files
+    cmds:
+      - cargo fmt
+
+  fmt:check:
+    desc: Check Rust formatting without changing files
+    cmds:
+      - cargo fmt --check
+
+  lint:
+    desc: Run Clippy for all targets without launching UI or contacting GitHub
+    cmds:
+      - cargo clippy --locked --offline --all-targets -- -D warnings
+
+  test:
+    desc: Run offline tests (fake gh only; no UI or real API requests)
+    cmds:
+      - cargo test --locked --offline {{.CLI_ARGS}}
+
+  test:live:
+    desc: Check real GitHub account/repos/public events via gh (network; no UI)
+    cmds:
+      - cargo run --locked --offline --example github_check -- --live
+
+  test:ui:
+    desc: Opt-in GUI captures; requires approval and ALLOW_GUI=1 (disrupts mouse)
+    preconditions:
+      - sh: 'test "{{.ALLOW_GUI | default "0"}}" = "1"'
+        msg: 'GUI testing is paused. Ask for approval, then use: task test:ui ALLOW_GUI=1'
+    cmds:
+      - cargo run --locked --offline --example visual_check -- --allow-gui
+
+  check:
+    desc: Run formatting, offline tests, Clippy, and build sequentially (no UI/network)
+    cmds:
+      - task: fmt:check
+      - task: test
+      - task: lint
+      - task: build

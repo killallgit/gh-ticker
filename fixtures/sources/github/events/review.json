@@ -1,0 +1,13 @@
+{
+  "id": "500004",
+  "type": "PullRequestReviewEvent",
+  "actor": {"id": 103, "login": "sample-morgan"},
+  "repo": {"id": 201, "name": "sample-org/widget-api", "url": "https://api.github.com/repos/sample-org/widget-api"},
+  "payload": {
+    "action": "created",
+    "pull_request": {"id": 401, "number": 42, "title": "Fix session expiry", "html_url": "https://github.com/sample-org/widget-api/pull/42"},
+    "review": {"id": 701, "user": {"id": 103, "login": "sample-morgan"}, "state": "approved", "body": "Looks good with the new test.", "submitted_at": "2026-07-17T14:06:00Z", "commit_id": "2222222222222222222222222222222222222222"}
+  },
+  "public": false,
+  "created_at": "2026-07-17T14:06:00Z"
+}

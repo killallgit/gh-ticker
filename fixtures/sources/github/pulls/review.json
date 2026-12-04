@@ -1,0 +1,10 @@
+{
+  "id": 701, "node_id": "PRR_sample_701",
+  "user": {"id": 103, "login": "sample-morgan", "type": "User"},
+  "body": "Looks good with the new test.", "state": "APPROVED",
+  "html_url": "https://github.com/sample-org/widget-api/pull/42#pullrequestreview-701",
+  "pull_request_url": "https://api.github.com/repos/sample-org/widget-api/pulls/42",
+  "submitted_at": "2026-07-17T14:06:00Z",
+  "commit_id": "2222222222222222222222222222222222222222",
+  "author_association": "MEMBER"
+}

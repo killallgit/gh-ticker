@@ -1,0 +1,14 @@
+{
+  "id": 401, "node_id": "PR_sample_401", "number": 42,
+  "url": "https://api.github.com/repos/sample-org/widget-api/pulls/42",
+  "html_url": "https://github.com/sample-org/widget-api/pull/42",
+  "state": "open", "locked": false, "title": "Fix session expiry", "body": "Handle refreshed sessions without dropping the expiry time.",
+  "user": {"id": 101, "login": "sample-alex", "type": "User"},
+  "labels": [{"id": 601, "name": "bug", "color": "d73a4a"}],
+  "assignees": [], "requested_reviewers": [{"id": 103, "login": "sample-morgan"}], "requested_teams": [],
+  "draft": true, "merged": false, "merged_at": null, "closed_at": null,
+  "created_at": "2026-07-17T14:02:00Z", "updated_at": "2026-07-17T14:06:00Z",
+  "head": {"ref": "fix-session", "sha": "2222222222222222222222222222222222222222", "repo": {"id": 202, "full_name": "sample-alex/widget-api"}},
+  "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111", "repo": {"id": 201, "full_name": "sample-org/widget-api"}},
+  "comments": 1, "review_comments": 1, "commits": 1, "additions": 8, "deletions": 2, "changed_files": 2
+}

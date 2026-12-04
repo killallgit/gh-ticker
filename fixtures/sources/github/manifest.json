@@ -1,0 +1,73 @@
+{
+  "provenance": "Hand-authored synthetic examples based on GitHub documentation. No account data was fetched.",
+  "completeness": "Selected-field examples, not complete API responses or JSON Schemas. Names, IDs, URLs, timestamps, bodies, node IDs, and emails are illustrative. Field presence in an example is not a guarantee for every response or API version.",
+  "usage": "The five events/ examples supplement the captured feed in the offline ticker and are labeled Synthetic. Other resource examples remain design inventory. Webhook example is for comparison, not a configured receiver.",
+  "fixtures": [
+    {
+      "file": "events/push.json",
+      "origin": "GET /repos/{owner}/{repo}/events — one PushEvent array element",
+      "documentation": "https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pushevent",
+      "fields": ["/id", "/type", "/actor/login", "/repo/id", "/repo/name", "/payload/ref", "/payload/before", "/payload/head", "/payload/push_id", "/created_at"]
+    },
+    {
+      "file": "events/pull-request.json",
+      "origin": "GET /repos/{owner}/{repo}/events — one PullRequestEvent array element",
+      "documentation": "https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pullrequestevent",
+      "fields": ["/id", "/type", "/actor/login", "/repo/name", "/payload/action", "/payload/number", "/payload/pull_request/title", "/created_at"]
+    },
+    {
+      "file": "events/issue-comment.json",
+      "origin": "GET /repos/{owner}/{repo}/events — one IssueCommentEvent array element, on a PR conversation",
+      "documentation": "https://docs.github.com/en/rest/using-the-rest-api/github-event-types#issuecommentevent",
+      "fields": ["/id", "/type", "/repo/name", "/payload/action", "/payload/issue/title", "/payload/issue/pull_request", "/payload/comment/body"]
+    },
+    {
+      "file": "events/review.json",
+      "origin": "GET /repos/{owner}/{repo}/events — one PullRequestReviewEvent array element",
+      "documentation": "https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pullrequestreviewevent",
+      "fields": ["/id", "/type", "/repo/name", "/payload/action", "/payload/pull_request/title", "/payload/review/state", "/payload/review/body"]
+    },
+    {
+      "file": "events/review-comment.json",
+      "origin": "GET /repos/{owner}/{repo}/events — one PullRequestReviewCommentEvent array element",
+      "documentation": "https://docs.github.com/en/rest/using-the-rest-api/github-event-types#pullrequestreviewcommentevent",
+      "fields": ["/id", "/type", "/repo/name", "/payload/action", "/payload/comment/path", "/payload/comment/line", "/payload/comment/body"]
+    },
+    {
+      "file": "pulls/pull-request.json",
+      "origin": "GET /repos/{owner}/{repo}/pulls/{pull_number} — response object",
+      "documentation": "https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request",
+      "fields": ["/id", "/number", "/title", "/labels", "/draft", "/base/repo/full_name", "/head/repo/full_name", "/updated_at"]
+    },
+    {
+      "file": "pulls/review.json",
+      "origin": "GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews — one response array element",
+      "documentation": "https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request",
+      "fields": ["/id", "/user/login", "/body", "/state", "/submitted_at", "/pull_request_url"]
+    },
+    {
+      "file": "issues/comment.json",
+      "origin": "GET /repos/{owner}/{repo}/issues/comments — one response array element",
+      "documentation": "https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository",
+      "fields": ["/id", "/user/login", "/body", "/issue_url", "/created_at", "/updated_at", "/reactions/total_count"]
+    },
+    {
+      "file": "actions/workflow-run.json",
+      "origin": "GET /repos/{owner}/{repo}/actions/runs — one workflow_runs array element",
+      "documentation": "https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository",
+      "fields": ["/id", "/name", "/event", "/status", "/conclusion", "/actor/login", "/triggering_actor/login", "/repository/full_name", "/head_repository/full_name", "/run_attempt", "/updated_at"]
+    },
+    {
+      "file": "commits/commit.json",
+      "origin": "GET /repos/{owner}/{repo}/commits/{ref} — response object",
+      "documentation": "https://docs.github.com/en/rest/commits/commits#get-a-commit",
+      "fields": ["/sha", "/commit/message", "/commit/author/date", "/author/login", "/committer/login", "/files", "/stats"]
+    },
+    {
+      "file": "webhooks/push.json",
+      "origin": "POST delivery with X-GitHub-Event: push; event type and delivery ID are headers, not JSON fields",
+      "documentation": "https://docs.github.com/en/webhooks/webhook-events-and-payloads#push",
+      "fields": ["/ref", "/before", "/after", "/repository/full_name", "/sender/login", "/pusher/name", "/commits", "/head_commit", "/forced"]
+    }
+  ]
+}

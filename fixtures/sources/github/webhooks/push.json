@@ -1,0 +1,12 @@
+{
+  "ref": "refs/heads/fix-session",
+  "before": "1111111111111111111111111111111111111111",
+  "after": "2222222222222222222222222222222222222222",
+  "created": false, "deleted": false, "forced": false,
+  "repository": {"id": 201, "name": "widget-api", "full_name": "sample-org/widget-api", "private": true},
+  "pusher": {"name": "sample-alex", "email": "alex@example.invalid"},
+  "sender": {"id": 101, "login": "sample-alex", "type": "User"},
+  "compare": "https://github.com/sample-org/widget-api/compare/111111111111...222222222222",
+  "commits": [{"id": "2222222222222222222222222222222222222222", "message": "Preserve session expiry after refresh", "timestamp": "2026-07-17T13:55:00Z", "author": {"name": "Sample Sam", "email": "sam@example.invalid", "username": "sample-sam"}, "committer": {"name": "Sample Alex", "email": "alex@example.invalid", "username": "sample-alex"}, "added": [], "removed": [], "modified": ["src/session.rs"]}],
+  "head_commit": {"id": "2222222222222222222222222222222222222222", "message": "Preserve session expiry after refresh", "timestamp": "2026-07-17T13:55:00Z"}
+}

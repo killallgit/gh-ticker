@@ -1,0 +1,11 @@
+{
+  "id": 501, "node_id": "IC_sample_501",
+  "url": "https://api.github.com/repos/sample-org/widget-api/issues/comments/501",
+  "html_url": "https://github.com/sample-org/widget-api/pull/42#issuecomment-501",
+  "issue_url": "https://api.github.com/repos/sample-org/widget-api/issues/42",
+  "user": {"id": 102, "login": "sample-sam", "type": "User"},
+  "body": "Can we cover the refresh-token case?",
+  "created_at": "2026-07-17T14:03:00Z", "updated_at": "2026-07-17T14:03:00Z",
+  "author_association": "MEMBER",
+  "reactions": {"total_count": 1, "+1": 1, "-1": 0, "laugh": 0, "hooray": 0, "confused": 0, "heart": 0, "rocket": 0, "eyes": 0}
+}

@@ -1,0 +1,5 @@
+/target/
+/.task/
+/tmp/
+.DS_Store
+*.sqlite3*

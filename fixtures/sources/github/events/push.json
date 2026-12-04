@@ -1,0 +1,9 @@
+{
+  "id": "500001",
+  "type": "PushEvent",
+  "actor": {"id": 101, "login": "sample-alex", "display_login": "sample-alex", "url": "https://api.github.com/users/sample-alex"},
+  "repo": {"id": 201, "name": "sample-org/widget-api", "url": "https://api.github.com/repos/sample-org/widget-api"},
+  "payload": {"repository_id": 201, "push_id": 301, "ref": "refs/heads/fix-session", "before": "1111111111111111111111111111111111111111", "head": "2222222222222222222222222222222222222222"},
+  "public": false,
+  "created_at": "2026-07-17T14:00:00Z"
+}

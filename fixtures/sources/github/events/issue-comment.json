@@ -1,0 +1,13 @@
+{
+  "id": "500003",
+  "type": "IssueCommentEvent",
+  "actor": {"id": 102, "login": "sample-sam"},
+  "repo": {"id": 201, "name": "sample-org/widget-api", "url": "https://api.github.com/repos/sample-org/widget-api"},
+  "payload": {
+    "action": "created",
+    "issue": {"id": 402, "number": 42, "title": "Fix session expiry", "pull_request": {"url": "https://api.github.com/repos/sample-org/widget-api/pulls/42", "html_url": "https://github.com/sample-org/widget-api/pull/42"}},
+    "comment": {"id": 501, "body": "Can we cover the refresh-token case?", "user": {"id": 102, "login": "sample-sam"}, "created_at": "2026-07-17T14:03:00Z", "updated_at": "2026-07-17T14:03:00Z", "html_url": "https://github.com/sample-org/widget-api/pull/42#issuecomment-501"}
+  },
+  "public": false,
+  "created_at": "2026-07-17T14:03:00Z"
+}

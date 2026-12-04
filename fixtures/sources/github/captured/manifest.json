@@ -1,0 +1,151 @@
+{
+  "synthetic": false,
+  "public_data_only": true,
+  "provenance": "Unmodified response bodies captured with the existing GitHub CLI login from public iced-rs repositories. No authentication headers or private account responses are stored.",
+  "hostname": "github.com",
+  "api_version": "2022-11-28",
+  "scope": "Small first-page samples, not exhaustive history. Empty arrays are valid captured responses. Offline development mocks only; tests must never refresh them.",
+  "responses": [
+    {
+      "file": "repository.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:52.474638+00:00",
+      "shape": "object",
+      "response_headers": {
+        "etag": "W/\"d653635241ad7d009c2e3f9563ed77bef242e42cf76508ba376e30529635ff1f\"",
+        "x-github-api-version-selected": "2022-11-28"
+      }
+    },
+    {
+      "file": "repositories.json",
+      "method": "GET",
+      "endpoint": "/orgs/iced-rs/repos?type=public&sort=updated&per_page=5",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:52.916235+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"26ee9a222560a7f8272f24503d68dd5eff220154b3bb4340267a769f90fb6a73\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 5
+    },
+    {
+      "file": "events.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/events?per_page=20",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:53.400858+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"53b730e4b2860bbca39fa346b6a858957a7c4bb96bd8a3e54d23032b0a525c7f\"",
+        "x-github-api-version-selected": "2022-11-28",
+        "x-poll-interval": "60"
+      },
+      "items": 20
+    },
+    {
+      "file": "pull-requests.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/pulls?state=all&sort=updated&direction=desc&per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:54.087940+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"288f386da3702a2ff817fd73dda3b4581e336afa4e6798cf21389c377afb81cf\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 3
+    },
+    {
+      "file": "issues.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/issues?state=all&sort=updated&direction=desc&per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:54.754376+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"08e8573554577752e51ca50d900fad36dc26505ea4f1d8bd44b55ce2c8e904f9\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 3
+    },
+    {
+      "file": "issue-comments.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/issues/comments?sort=updated&direction=desc&per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:55.249832+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"911be67b37abfb0cdd1c094bea3ed9b4c43cc45d4d86d30d4f97b1c1ad2a3773\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 3
+    },
+    {
+      "file": "review-comments.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/pulls/comments?sort=updated&direction=desc&per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:55.987875+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"2c73dffb5884641e5245fc7dba72ee4170a3e66fd0ecbe4f84607d2c83c7a7b5\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 3
+    },
+    {
+      "file": "workflow-runs.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/actions/runs?per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:56.401124+00:00",
+      "shape": "object",
+      "response_headers": {
+        "etag": "W/\"58f059043b654f496fdbc275fb0f171f6359ca5f8ba9a38472dd378e15e7b658\"",
+        "x-github-api-version-selected": "2022-11-28"
+      }
+    },
+    {
+      "file": "commits.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/commits?per_page=3",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:56.820250+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"6bd6c234105f1822fec0ed9c2aeedd7afeab7d8525ae365eee3c3f15fbd906d6\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 3
+    },
+    {
+      "file": "pull-request.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/pulls/3127",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:57.168441+00:00",
+      "shape": "object",
+      "response_headers": {
+        "etag": "\"f9981cecc6822f4ac39f870e8b4420dcd9216ab992f27bcbb01af23ed7f26acd\"",
+        "x-github-api-version-selected": "2022-11-28"
+      }
+    },
+    {
+      "file": "reviews.json",
+      "method": "GET",
+      "endpoint": "/repos/iced-rs/iced/pulls/3127/reviews?per_page=5",
+      "status": 200,
+      "captured_at": "2026-12-03T23:24:57.601612+00:00",
+      "shape": "array",
+      "response_headers": {
+        "etag": "W/\"30c3a5bde48dda29eef22e5a718003cc3d827abd61ad3dd3cf17384719e2f0a2\"",
+        "x-github-api-version-selected": "2022-11-28"
+      },
+      "items": 1
+    }
+  ]
+}

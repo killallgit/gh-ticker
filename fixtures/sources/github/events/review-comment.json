@@ -1,0 +1,13 @@
+{
+  "id": "500005",
+  "type": "PullRequestReviewCommentEvent",
+  "actor": {"id": 102, "login": "sample-sam"},
+  "repo": {"id": 201, "name": "sample-org/widget-api", "url": "https://api.github.com/repos/sample-org/widget-api"},
+  "payload": {
+    "action": "created",
+    "pull_request": {"id": 401, "number": 42, "title": "Fix session expiry"},
+    "comment": {"id": 502, "body": "Use the monotonic clock here.", "user": {"id": 102, "login": "sample-sam"}, "path": "src/session.rs", "diff_hunk": "@@ -10,2 +10,2 @@", "line": 12, "side": "RIGHT", "pull_request_review_id": 702, "commit_id": "2222222222222222222222222222222222222222", "created_at": "2026-07-17T14:04:00Z", "updated_at": "2026-07-17T14:04:00Z"}
+  },
+  "public": false,
+  "created_at": "2026-07-17T14:04:00Z"
+}

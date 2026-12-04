@@ -1,0 +1,19 @@
+{
+  "sha": "2222222222222222222222222222222222222222",
+  "node_id": "C_sample_2222",
+  "url": "https://api.github.com/repos/sample-org/widget-api/commits/2222222222222222222222222222222222222222",
+  "html_url": "https://github.com/sample-org/widget-api/commit/2222222222222222222222222222222222222222",
+  "commit": {
+    "author": {"name": "Sample Sam", "email": "sam@example.invalid", "date": "2026-07-17T13:50:00Z"},
+    "committer": {"name": "Sample Alex", "email": "alex@example.invalid", "date": "2026-07-17T13:55:00Z"},
+    "message": "Preserve session expiry after refresh",
+    "tree": {"sha": "3333333333333333333333333333333333333333"},
+    "comment_count": 0,
+    "verification": {"verified": false, "reason": "unsigned", "signature": null, "payload": null, "verified_at": null}
+  },
+  "author": {"id": 102, "login": "sample-sam", "type": "User"},
+  "committer": {"id": 101, "login": "sample-alex", "type": "User"},
+  "parents": [{"sha": "1111111111111111111111111111111111111111"}],
+  "stats": {"total": 10, "additions": 8, "deletions": 2},
+  "files": [{"filename": "src/session.rs", "status": "modified", "additions": 8, "deletions": 2, "changes": 10}]
+}
