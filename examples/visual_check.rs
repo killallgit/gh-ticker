@@ -17,6 +17,25 @@ enum Step {
 fn steps() -> VecDeque<Step> {
     use AppMessage::*;
     use Step::*;
+    if let Ok(scenario) = std::env::var("GH_TICKER_UI_BUDGET") {
+        let names = match scenario.as_str() {
+            "known" => ["budget-known", "budget-known-later", "budget-known-bar"],
+            "unknown" => [
+                "budget-unknown",
+                "budget-unknown-later",
+                "budget-unknown-bar",
+            ],
+            _ => panic!("budget fixture must be known or unknown"),
+        };
+        return VecDeque::from([
+            Wait,
+            Capture(names[0], false),
+            Wait,
+            Capture(names[1], false),
+            Change(vec![ToggleCollapsed]),
+            Capture(names[2], true),
+        ]);
+    }
     if std::env::var_os("GH_TICKER_UI_SHORT").is_some() {
         return VecDeque::from([Wait, Wait, Wait, Capture("geometry", false)]);
     }
@@ -253,9 +272,13 @@ fn main() -> iced::Result {
                     gh_ticker::event_archive::EventArchive::open(path).unwrap(),
                 ))
             });
+            if std::env::var_os("GH_TICKER_UI_BUDGET").is_some() {
+                preferences.window.width = window_layout::MIN_WIDTH;
+            }
+            let width = preferences.window.width;
             let (mut app, boot_task) = App::boot(preferences, None, None, archive);
             let open_task = app.open_ticker(window::Settings {
-                size: iced::Size::new(window_layout::WIDTH, window_layout::HEIGHT),
+                size: iced::Size::new(width, window_layout::HEIGHT),
                 decorations: false,
                 resizable: true,
                 level: window::Level::AlwaysOnTop,

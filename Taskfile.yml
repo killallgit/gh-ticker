@@ -27,6 +27,16 @@ tasks:
     cmds:
       - cargo build --locked --offline {{.CLI_ARGS}}
 
+  bundle:macos:
+    desc: Build an unsigned GH Ticker.app with a stable macOS bundle ID (no launch)
+    cmds:
+      - python3 scripts/bundle_macos.py
+
+  test:bundle:
+    desc: Test app packaging and a fake shell launcher only (no UI/network)
+    cmds:
+      - PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_bundle_macos.py
+
   fmt:
     desc: Format Rust source files
     cmds:
@@ -65,5 +75,6 @@ tasks:
     cmds:
       - task: fmt:check
       - task: test
+      - task: test:bundle
       - task: lint
       - task: build
