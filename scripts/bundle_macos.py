@@ -6,6 +6,7 @@ import platform
 import plistlib
 import shutil
 import subprocess
+import sys
 
 
 LAUNCHER = '''#!/bin/sh
@@ -62,12 +63,30 @@ def main():
     metadata = json.loads(result.stdout)
     package = next(package for package in metadata["packages"] if package["name"] == "gh-ticker")
     target = Path(metadata["target_directory"])
-    subprocess.run(
-        ["cargo", "build", "--locked", "--offline", "--release", "--bin", "gh-ticker"],
-        cwd=root, check=True,
+    result = subprocess.run(
+        ["cargo", "build", "--locked", "--offline", "--release", "--bin", "gh-ticker",
+         "--message-format=json-render-diagnostics"],
+        cwd=root, check=True, stdout=subprocess.PIPE, text=True,
     )
+    binary = None
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if message.get("reason") == "compiler-message":
+            rendered = message.get("message", {}).get("rendered")
+            if rendered:
+                print(rendered, end="", file=sys.stderr)
+        elif (
+            message.get("reason") == "compiler-artifact"
+            and message.get("package_id") == package["id"]
+            and message.get("target", {}).get("name") == "gh-ticker"
+            and "bin" in message.get("target", {}).get("kind", [])
+            and message.get("executable")
+        ):
+            binary = Path(message["executable"])
+    if binary is None:
+        raise SystemExit("Cargo did not report a gh-ticker binary executable")
     output = target / "bundle" / "GH Ticker.app"
-    build_bundle(target / "release" / "gh-ticker", output, package["version"])
+    build_bundle(binary, output, package["version"])
     print(output)
 
 

@@ -51,7 +51,7 @@ Build without launching anything:
 task bundle:macos
 ```
 
-The task prints the exact `GH Ticker.app` path under Cargo's target directory (`bundle/GH Ticker.app`), honoring custom target-directory configuration. Alternatively, capture it and inspect the metadata:
+The task prints the exact `GH Ticker.app` path under Cargo's target directory (`bundle/GH Ticker.app`), honoring custom target-directory configuration. It packages the executable reported by Cargo, including when a build target is configured, rather than guessing a release path. Alternatively, capture it and inspect the metadata:
 
 ```sh
 APP="$(python3 scripts/bundle_macos.py)"

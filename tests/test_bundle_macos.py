@@ -1,4 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -103,23 +105,74 @@ class BundleTests(unittest.TestCase):
             self.build()
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_main_uses_offline_cargo_metadata_target_directory(self):
-        target = self.root / "custom target"
+    def run_main_with_artifacts(self, target, messages):
         metadata = {
-            "packages": [{"name": "gh-ticker", "version": "3.2.1"}],
+            "packages": [{"id": "ticker-package", "name": "gh-ticker", "version": "3.2.1"}],
             "target_directory": str(target),
         }
+        stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(bundle_macos.platform, "system", return_value="Darwin"), \
              patch.object(bundle_macos.subprocess, "run") as run, \
-             patch.object(bundle_macos, "build_bundle") as build:
-            run.return_value.stdout = json.dumps(metadata)
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0, json.dumps(metadata)),
+                subprocess.CompletedProcess([], 0, "\n".join(json.dumps(message) for message in messages)),
+            ]
             bundle_macos.main()
+        return run, stdout.getvalue(), stderr.getvalue()
+
+    def artifact(self, executable, **overrides):
+        return {
+            "reason": "compiler-artifact",
+            "package_id": "ticker-package",
+            "target": {"name": "gh-ticker", "kind": ["bin"]},
+            "executable": str(executable) if executable else None,
+            **overrides,
+        }
+
+    def test_main_uses_configured_target_artifact_even_with_stale_host_binary(self):
+        target = self.root / "custom target"
+        stale = target / "release" / "gh-ticker"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale host binary")
+        stale.chmod(0o755)
+        executable = target / "aarch64-apple-darwin" / "release" / "gh-ticker"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(self.binary.read_bytes())
+        executable.chmod(0o751)
+        messages = [
+            {"reason": "compiler-message", "message": {"rendered": "warning: example\n"}},
+            self.artifact(executable),
+            self.artifact(stale, package_id="another-package"),
+            self.artifact(stale, target={"name": "other-bin", "kind": ["bin"]}),
+            self.artifact(stale, target={"name": "gh-ticker", "kind": ["lib"]}),
+            self.artifact(None),
+            {"reason": "build-finished", "success": True},
+        ]
+        run, stdout, stderr = self.run_main_with_artifacts(target, messages)
+        output = target / "bundle" / "GH Ticker.app"
+        self.assertEqual((output / "Contents/MacOS/gh-ticker-bin").read_bytes(), executable.read_bytes())
+        self.assertEqual(stdout, f"{output}\n")
+        self.assertEqual(stderr, "warning: example\n")
+        with (output / "Contents/Info.plist").open("rb") as stream:
+            self.assertEqual(plistlib.load(stream)["CFBundleVersion"], "3.2.1")
         self.assertEqual(run.call_args_list[0].args[0], ["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version", "1"])
-        self.assertEqual(run.call_args_list[1].args[0], ["cargo", "build", "--locked", "--offline", "--release", "--bin", "gh-ticker"])
+        self.assertEqual(run.call_args_list[1].args[0], ["cargo", "build", "--locked", "--offline", "--release", "--bin", "gh-ticker", "--message-format=json-render-diagnostics"])
         for call in run.call_args_list:
             self.assertTrue(call.kwargs["check"])
             self.assertEqual(call.kwargs["cwd"], SCRIPT.parents[1])
-        build.assert_called_once_with(target / "release" / "gh-ticker", target / "bundle" / "GH Ticker.app", "3.2.1")
+        self.assertEqual(run.call_args_list[1].kwargs["stdout"], subprocess.PIPE)
+        self.assertNotIn("stderr", run.call_args_list[1].kwargs)
+
+    def test_main_rejects_missing_executable_artifact_without_using_stale_binary(self):
+        target = self.root / "target"
+        stale = target / "release" / "gh-ticker"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(self.binary.read_bytes())
+        stale.chmod(0o755)
+        with self.assertRaisesRegex(SystemExit, "Cargo did not report a gh-ticker binary executable"):
+            self.run_main_with_artifacts(target, [self.artifact(None)])
+        self.assertFalse((target / "bundle").exists())
 
     def test_main_rejects_non_macos_before_running_cargo(self):
         with patch.object(bundle_macos.platform, "system", return_value="Linux"), \
