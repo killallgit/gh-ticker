@@ -122,6 +122,25 @@ struct Poll {
     blocked: Option<&'static str>,
 }
 
+impl Poll {
+    fn due_at(&self, interval: PollInterval) -> Instant {
+        if self.page == 1 {
+            self.last_finished.map_or(self.due, |last| {
+                self.due
+                    .max(after(last, interval.duration().max(self.server_interval)))
+            })
+        } else {
+            self.due
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WaitTiming {
+    Known,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Discovery {
     Account,
@@ -140,6 +159,7 @@ pub struct LiveState {
     pending: Option<Request>,
     sequence: u64,
     permitted_at: Instant,
+    waiting: Option<WaitTiming>,
     failures: u32,
     rate_remaining: Option<u64>,
     rate_reset: Option<u64>,
@@ -156,6 +176,7 @@ impl LiveState {
             pending: None,
             sequence: 0,
             permitted_at: now.monotonic,
+            waiting: None,
             failures: 0,
             rate_remaining: None,
             rate_reset: None,
@@ -252,6 +273,45 @@ impl LiveState {
         )
     }
 
+    /// Read-only footer feedback. Rendering it never schedules or probes GitHub.
+    pub fn waiting_status(
+        &self,
+        filters: &Filters,
+        interval: PollInterval,
+        now: Clock,
+    ) -> Option<String> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let timing = self.waiting?;
+        let resume_at = match self.discovery {
+            Discovery::Stopped => return None,
+            Discovery::Account | Discovery::Repositories(_) => self.permitted_at,
+            Discovery::Complete => self.permitted_at.max(
+                self.polls
+                    .iter()
+                    .filter(|(id, poll)| {
+                        poll.blocked.is_none() && filters.repository_allowed(**id, &poll.name.0)
+                    })
+                    .map(|(_, poll)| poll.due_at(interval))
+                    .min()?,
+            ),
+        };
+        if now.monotonic >= resume_at {
+            return None;
+        }
+        Some(match timing {
+            WaitTiming::Unknown => "Waiting for GitHub".to_owned(),
+            WaitTiming::Known => {
+                let seconds = resume_at
+                    .duration_since(now.monotonic)
+                    .as_nanos()
+                    .div_ceil(1_000_000_000);
+                format!("Resuming in {:02}:{:02}", seconds / 60, seconds % 60)
+            }
+        })
+    }
+
     pub fn catalog_ready(&self) -> bool {
         matches!(self.discovery, Discovery::Complete)
     }
@@ -292,17 +352,9 @@ impl LiveState {
                     .polls
                     .iter()
                     .filter(|(id, poll)| {
-                        let due = if poll.page == 1 {
-                            poll.last_finished.map_or(poll.due, |last| {
-                                poll.due
-                                    .max(after(last, interval.duration().max(poll.server_interval)))
-                            })
-                        } else {
-                            poll.due
-                        };
                         poll.blocked.is_none()
                             && filters.repository_allowed(**id, &poll.name.0)
-                            && due <= now.monotonic
+                            && poll.due_at(interval) <= now.monotonic
                     })
                     .min_by_key(|(id, poll)| (poll.due, **id))?;
                 (
@@ -358,13 +410,21 @@ impl LiveState {
                 return false;
             }
         };
-        self.permitted_at = after(now.monotonic, request_delay(&response, now.wall));
-        self.rate_remaining = response
-            .header("x-ratelimit-remaining")
-            .and_then(|value| value.parse().ok());
-        self.rate_reset = response
-            .header("x-ratelimit-reset")
-            .and_then(|value| value.parse().ok());
+        self.update_budget(&response, now);
+        let retry = retry_after(&response, now.wall);
+        let delay = budget_delay(self.rate_remaining, self.rate_reset, now.wall).max(retry);
+        self.permitted_at = self.permitted_at.max(after(now.monotonic, delay));
+        self.waiting = if retry.is_zero()
+            && ((self.rate_remaining == Some(0) && self.rate_reset.is_none())
+                || (matches!(response.status, 403 | 429)
+                    && (self.rate_remaining != Some(0) || self.rate_reset.is_none())))
+        {
+            Some(WaitTiming::Unknown)
+        } else if delay > Duration::from_secs(1) {
+            Some(WaitTiming::Known)
+        } else {
+            None
+        };
         if response.status == 451
             && let RequestKind::Events { id, .. } = request.kind
             && let Some(poll) = self.polls.get_mut(&id)
@@ -531,11 +591,42 @@ impl LiveState {
         Ok(())
     }
 
+    fn update_budget(&mut self, response: &Response, now: Clock) {
+        let wall_seconds = now
+            .wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if self.rate_reset.is_some_and(|reset| reset < wall_seconds) {
+            self.rate_remaining = None;
+            self.rate_reset = None;
+        }
+        if let Some(remaining) = response
+            .header("x-ratelimit-remaining")
+            .and_then(|value| value.parse().ok())
+        {
+            self.rate_remaining = Some(remaining);
+        } else if response.status != 304 {
+            // Missing metadata is not evidence of a replenished budget. A 304 is
+            // uncharged; conservatively charge other responses until reset.
+            self.rate_remaining = self
+                .rate_remaining
+                .map(|remaining| remaining.saturating_sub(1));
+        }
+        if let Some(reset) = response
+            .header("x-ratelimit-reset")
+            .and_then(|value| value.parse().ok())
+        {
+            self.rate_reset = Some(reset);
+        }
+    }
+
     fn fail(&mut self, request: &Request, message: &str, retry: Duration, now: Clock) {
         self.failures = self.failures.saturating_add(1);
         let seconds = (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900);
         let deadline = after(now.monotonic, retry.max(Duration::from_secs(seconds)));
         self.permitted_at = self.permitted_at.max(deadline);
+        self.waiting.get_or_insert(WaitTiming::Known);
         self.errors
             .insert(request.kind.error_key(), message.to_owned());
         if let RequestKind::Events { id, .. } = request.kind
@@ -573,23 +664,27 @@ fn retry_after(response: &Response, wall: SystemTime) -> Duration {
 
 /// Conservative spacing shared by the app scheduler and opt-in headless check.
 pub fn request_delay(response: &Response, wall: SystemTime) -> Duration {
-    let now = wall
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let remaining = response
         .header("x-ratelimit-remaining")
         .and_then(|value| value.parse::<u64>().ok());
     let reset = response
         .header("x-ratelimit-reset")
         .and_then(|value| value.parse::<u64>().ok());
+    budget_delay(remaining, reset, wall).max(retry_after(response, wall))
+}
+
+fn budget_delay(remaining: Option<u64>, reset: Option<u64>, wall: SystemTime) -> Duration {
+    let now = wall
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let seconds = match (remaining, reset) {
         (Some(0), Some(reset)) => reset.saturating_sub(now).saturating_add(1).max(1),
         (Some(0), None) => 60,
         (Some(remaining), Some(reset)) => reset.saturating_sub(now).div_ceil(remaining).max(1),
         _ => 1,
     };
-    Duration::from_secs(seconds).max(retry_after(response, wall))
+    Duration::from_secs(seconds)
 }
 
 fn after(now: Instant, delay: Duration) -> Instant {

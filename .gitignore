@@ -2,4 +2,12 @@
 /.task/
 /tmp/
 .DS_Store
+__pycache__/
 *.sqlite3*
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

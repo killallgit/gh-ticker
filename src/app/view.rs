@@ -30,6 +30,14 @@ const GROUND: Color = Color::from_rgb8(17, 25, 35);
 const ERROR: Color = Color::from_rgb8(255, 170, 160);
 const COUNT_WIDTH: f32 = 40.0;
 
+fn compact_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<iced::widget::Text<'a>>,
+    position: tooltip::Position,
+) -> iced::widget::Tooltip<'a, Message> {
+    tooltip(content, label.into().size(11), position).padding(8)
+}
+
 impl App {
     pub fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
         if self.debug_window == Some(id) {
@@ -54,7 +62,7 @@ impl App {
             let drag_bar = container(
                 row![
                     drag,
-                    tooltip(
+                    compact_tooltip(
                         button(text("-").size(16))
                             .padding([2, 10])
                             .on_press(Message::ToggleCollapsed)
@@ -85,15 +93,28 @@ impl App {
 
     fn status_footer(&self, collapsed: bool) -> Element<'_, Message> {
         let height = if collapsed { BAR_HEIGHT } else { FOOTER_HEIGHT };
-        let count = self.visible_events().len();
-        let label = format!(
-            "{count}/{} · {}",
-            self.display_feed().events.len(),
-            self.source_label()
-        );
+        let now = super::Clock::now();
+        let label = self.footer_label(now);
         let status: Element<'_, Message> = if collapsed {
+            let title = container(
+                text(label)
+                    .size(10)
+                    .color(MUTED)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .clip(true);
+            let mut summary = row![title].spacing(8).align_y(Alignment::Center);
+            if let Some(waiting) = self.collection_wait_status(now) {
+                summary = summary.push(
+                    text(waiting)
+                        .size(10)
+                        .color(MUTED)
+                        .wrapping(text::Wrapping::None),
+                );
+            }
             mouse_area(
-                container(text(label).size(10).color(MUTED))
+                container(summary)
                     .width(Length::Fill)
                     .height(height - 1.0)
                     .align_y(Alignment::Center),
@@ -120,7 +141,7 @@ impl App {
             );
         }
         if collapsed {
-            controls = controls.push(tooltip(
+            controls = controls.push(compact_tooltip(
                 button(text("+").size(15))
                     .padding([2, 8])
                     .on_press(Message::ToggleCollapsed)
@@ -129,7 +150,7 @@ impl App {
                 tooltip::Position::Top,
             ));
         } else {
-            controls = controls.push(tooltip(
+            controls = controls.push(compact_tooltip(
                 button(text("Fit").size(10))
                     .padding([4, 7])
                     .on_press(Message::FitContent)
@@ -138,7 +159,7 @@ impl App {
                 tooltip::Position::Top,
             ));
         }
-        controls = controls.push(tooltip(
+        controls = controls.push(compact_tooltip(
             button(
                 svg(svg::Handle::from_memory(
                     include_bytes!("../../assets/settings.svg").as_slice(),
@@ -157,7 +178,7 @@ impl App {
                 self.actual_size.width - FOOTER_INSET - GRIP_SIZE,
                 self.actual_size.height - (FOOTER_HEIGHT - 1.0 + GRIP_SIZE) / 2.0,
             );
-            controls = controls.push(tooltip(
+            controls = controls.push(compact_tooltip(
                 mouse_area(
                     svg(svg::Handle::from_memory(
                         include_bytes!("../../assets/resize.svg").as_slice(),
@@ -193,7 +214,7 @@ impl App {
         let matches = self.visible_events();
         let now = chrono::Local::now();
         let mut search = row![
-            tooltip(
+            compact_tooltip(
                 button(
                     svg(svg::Handle::from_memory(
                         include_bytes!("../../assets/filter.svg").as_slice()
@@ -226,7 +247,7 @@ impl App {
         for item in matches.iter().filter(|_| self.grouping == Grouping::All) {
             let event = &item.event;
             let entry = row![
-                tooltip(
+                compact_tooltip(
                     container(
                         svg(event_icon::handle(event.kind(), event.action()))
                             .width(16)
@@ -242,7 +263,7 @@ impl App {
                 ]
                 .spacing(4)
                 .width(Length::Fill),
-                tooltip(
+                compact_tooltip(
                     text(gh_ticker::event_time::label(event.created_at(), &now))
                         .size(11)
                         .color(MUTED),
@@ -334,7 +355,7 @@ impl App {
         ]
         .spacing(6);
         if let Some(history) = &self.history {
-            toolbar = toolbar.push(tooltip(
+            toolbar = toolbar.push(compact_tooltip(
                 row![
                     text(format!(
                         "Page {} · {HISTORY_PAGE_SIZE}/page",
@@ -464,7 +485,7 @@ impl App {
         }
         let header = row![
             container(tabs).width(Length::Fill),
-            tooltip(
+            compact_tooltip(
                 button(
                     svg(svg::Handle::from_memory(
                         include_bytes!("../../assets/close.svg").as_slice()
@@ -745,7 +766,7 @@ impl App {
             container(
                 column![
                     row![
-                        tooltip(
+                        compact_tooltip(
                             checkbox(selected == total)
                                 .label(format!("{} ({selected}/{total})", owner.owner))
                                 .on_toggle(move |enabled| Message::Owner(key.clone(), enabled))

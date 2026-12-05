@@ -11,6 +11,8 @@ Install [Task](https://taskfile.dev/installation/) alongside Rust and `gh`. Runn
 | `task setup` | Fetch locked Rust dependencies | No |
 | `task dev` | Start the app using saved settings; live GitHub is the default | **Yes** |
 | `task dev:mock` | Start offline mocks with a separate saved profile | **Yes** |
+| `task bundle:macos` | Build an unsigned macOS `.app` with stable bundle ID; prints its path | No |
+| `task test:bundle` | Check bundle metadata/layout and a fake launcher | No |
 | `task build` | Compile the app without launching it | No |
 | `task test` | Offline unit/integration tests with fake CLI processes | No |
 | `task test:live` | Real account/repository/public-feed API smoke check through `gh` | No |
@@ -20,9 +22,9 @@ Install [Task](https://taskfile.dev/installation/) alongside Rust and `gh`. Runn
 
 Extra Cargo arguments can follow `--`, e.g. `task test -- --test github_live` or `task build -- --release`. Run `task setup` first if offline checks report missing dependencies. Live API verification is deliberately excluded from `task check`.
 
-The user has explicitly approved GUI and full end-to-end verification, superseding the earlier GUI pause. `task test:ui` still requires `ALLOW_GUI=1` because it can disrupt the mouse. No watch/relaunch loop is configured.
+**UI testing is currently deferred by user instruction. Obtain fresh approval before launching native/UI checks.** `task test:ui` also requires `ALLOW_GUI=1` because it can disrupt the mouse. No watch/relaunch loop is configured.
 
-For repeatable native-window, conditional-request, 451, archive-restart and sound checks, run `python3 scripts/e2e_check.py --allow-gui --allow-audio` on macOS. See [verification results and limits](docs/e2e-verification.md).
+After fresh approval, repeatable native-window, conditional-request, 451, archive-restart and sound checks use `python3 scripts/e2e_check.py --allow-gui --allow-audio` on macOS. See [verification results and limits](docs/e2e-verification.md).
 
 ## GitHub access
 
@@ -39,6 +41,40 @@ Everything starts enabled. Owner and repository exclusions stop future requests 
 
 No GitHub App installation or webhook setup is required. Visibility still follows the active token/account and organization policy. Enterprise hosts are not configured in this version.
 
+## macOS bundle ID and Amethyst
+
+The packaged app's bundle ID is **`dev.killallgit.gh-ticker`**. It deliberately matches the existing data-directory identifier; packaging does not move or reset preferences/archives. Bare `cargo run` / `task dev` processes are still unbundled: launch the `.app` for Amethyst to identify it reliably.
+
+Build without launching anything:
+
+```sh
+task bundle:macos
+```
+
+The task prints the exact `GH Ticker.app` path under Cargo's target directory (`bundle/GH Ticker.app`), honoring custom target-directory configuration. It packages the executable reported by Cargo, including when a build target is configured, rather than guessing a release path. Alternatively, capture it and inspect the metadata:
+
+```sh
+APP="$(python3 scripts/bundle_macos.py)"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist"
+```
+
+For a later manual install/launch (not run by build or tests):
+
+```sh
+mkdir -p "$HOME/Applications"
+ditto "$APP" "$HOME/Applications/GH Ticker.app"
+open "$HOME/Applications/GH Ticker.app"
+```
+
+Append this ID to your existing `~/.amethyst.yml` floating list; do not replace other rules:
+
+```yaml
+floating:
+  - "dev.killallgit.gh-ticker"
+```
+
+This assumes Amethyst's default blacklist-style floating rules (`floating-is-blacklist: true`). Reload Amethyst's configuration and use the bundled app instead of an already-running Cargo process. The bundle launcher preserves inherited PATH and adds standard Homebrew locations so Finder launches can find `gh`; it does not read shell profiles, extract credentials or replace existing authentication. The bundle is local/unsigned, not notarized or an installer. Metadata/layout and launcher forwarding are verified without running the app; actual Amethyst/native-launch integration still requires approval to verify.
+
 ## Non-UI verification
 
 These checks do not launch windows or contact GitHub:
@@ -48,6 +84,7 @@ cargo fmt --check
 cargo test --offline
 cargo clippy --offline --all-targets -- -D warnings
 cargo build --offline
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p test_bundle_macos.py
 ```
 
 Transport tests use temporary fake `gh` executables; scheduler tests use deterministic clocks and saved responses. They cover subprocess arguments, timeout cleanup, bounded output, pagination, conditional requests, backoff, rate budgets, source cancellation/stale replies, source isolation, settings, and preserved raw payloads.
@@ -60,7 +97,7 @@ cargo run --example github_check -- --live
 
 It reads the account, a one-record repository page, and the public `iced-rs/iced` event feed. Output contains only status/counts—not identities, repository names, credentials, or payloads. It does not save responses or edit preferences, and stops if the available rate budget requires a long wait. It is not a full private-repository coverage test.
 
-Approved verification now includes 19 real native captures and a passing fake HTTP/CLI end-to-end app pipeline: callbacks, repository `451` blocking, actual conditional `304` responses, one actual macOS `afplay` playback, and request spacing greater than one second. Restart checks remain ongoing; the parent verification report will record final counts later. This does not establish native-picker automation, Windows playback, or all-platform verification. The visual-check example remains guarded by `--allow-gui` and explicitly forces mock mode.
+Earlier verification includes native captures and a passing fake HTTP/CLI end-to-end app pipeline: callbacks, repository `451` blocking, conditional `304` responses, macOS `afplay` playback, request spacing greater than one second, and silent archive restoration across restart. Budget-footer changes have non-UI regression coverage; their native validation is incomplete and deferred pending fresh approval (`gh-ticker-7rs.16`). This does not establish native-picker automation, Windows playback, or all-platform verification. The visual-check example remains guarded by `--allow-gui`; its default is mock mode, with optional fake-CLI live fixtures.
 
 ## App launch, when approved
 
@@ -76,13 +113,13 @@ For isolated offline development:
 cargo run -- --mock
 ```
 
-`--mock` starts in offline mode and uses a separate `mock-preferences.json` profile, so subscription/Settings/layout choices persist without overwriting the normal profile; feed navigation still resets on startup. It makes no GitHub calls unless you explicitly enable live mode in Settings; each `--mock` launch starts offline regardless of the saved source flag. Approved native captures and end-to-end checks have exercised the app; restart verification remains ongoing.
+`--mock` starts in offline mode and uses a separate `mock-preferences.json` profile, so subscription/Settings/layout choices persist without overwriting the normal profile; feed navigation still resets on startup. It makes no GitHub calls unless you explicitly enable live mode in Settings; each `--mock` launch starts offline regardless of the saved source flag. Earlier native captures and end-to-end checks exercised the app, including restart restoration; budget-footer native validation remains deferred.
 
-The macOS-first ticker stays above ordinary windows. Drag the narrow **top strip** (or collapsed status text) to move it. The **−** control collapses it to a 28px status bar; **+** restores it without resetting filters. The footer **settings cog** and filter SVG button left of Feed search open the same independent, normal native **Controls window**, selecting its **Settings** or **Filters** top tab respectively. Repeated opens reuse its window ID. Its native X closes only Controls. Opening or closing Controls never replaces the ticker stream, expands/collapses it, or changes its geometry. The menu-bar bell offers **Show activity**, **Settings**, **Reset overlay position**, and **Quit**.
+The macOS-first ticker stays above ordinary windows. Drag the narrow **top strip** (or collapsed status text) to move it. The **−** control collapses it to a 28px status bar naming the latest event matching the current feed filters; **+** restores it without resetting filters. The collapsed window title carries the same event name. Long names stay on one clipped line; paused/empty states are explicit, and offline sample names retain their source label. Budget-wait text stays visible alongside the collapsed event title. The footer **settings cog** and filter SVG button left of Feed search open the same independent, normal native **Controls window**, selecting its **Settings** or **Filters** top tab respectively. Repeated opens reuse its window ID. Its native X closes only Controls. Opening or closing Controls never replaces the ticker stream, expands/collapses it, or changes its geometry. The menu-bar bell offers **Show activity**, **Settings**, **Reset overlay position**, and **Quit**.
 
 Ticker height automatically follows its content, including wrapped text. Long lists scroll: automatic ticker height caps at 640px and 85% of the current monitor where supported. Resize using native edges or the ticker footer grip. Controls defaults to 840×640px with a 640px minimum and independent native resizing. Persisted `settings_window` now truly stores Controls geometry, distinct from ticker geometry. **Fit** restores the ticker's automatic height without changing width, filters, or selections. The empty stream shows only “No activity to show” and a small reset button, centered on both axes; Fit measures its natural height.
 
-Windows tray/process code is included but unverified. Linux has overlay controls only; its tray is not implemented and Linux builds are unverified. Full-screen/system surfaces can appear above the overlay; Wayland can restrict positioning. Signed bundles and their launch PATH are not configured yet.
+Windows tray/process code is included but unverified. Linux has overlay controls only; its tray is not implemented and Linux builds are unverified. Full-screen/system surfaces can appear above the overlay; Wayland can restrict positioning. An unsigned local macOS bundle is available as described below; signing/notarization and distribution are not configured.
 
 ## Grouping and drill-down
 
@@ -128,7 +165,8 @@ Automatic playback accepts only LIVE events with new unique database IDs that pa
 
 - Sequential GETs, one in-flight request, and a one-second dispatch deadline preserved across cancellation; the UI thread never waits on `gh`. Manual Refresh is debounced by 500ms. Activity pause preserves retained data and selections.
 - Per-repository timing uses the slower of the configured minimum and GitHub's `X-Poll-Interval`.
-- Primary-budget headers pace requests; exhausted budgets wait until reset. `Retry-After` seconds/HTTP dates and exponential 60s–15min failure backoff are respected. Backoff is conservative across the source.
+- Primary-budget headers pace requests; exhausted budgets wait until reset. Known budget snapshots survive missing headers until their reset; headerless non-304 responses conservatively reduce the cached remaining count. `Retry-After` seconds/HTTP dates and exponential 60s–15min failure backoff are respected. Backoff is conservative across the source.
+- During enforced waits, the expanded footer replaces its ordinary status and the collapsed bar adds status beside the event name: **Resuming in MM:SS** for a known next-attempt deadline, including a later repository/server interval, or **Waiting for GitHub** when reset/retry timing is unknown. This is not a guarantee that GitHub will accept the next request. The existing UI clock updates the text without extra API calls; pause/offline hides it, and refresh/mode changes cannot bypass waits. There is no budget popup or override.
 - HTTP `451` suspends only the affected repository until explicit Refresh; it is not a rate limit. Blocked replies never leak into the stream or sounds.
 - ETags are sent on the first feed page. Actual conditional GET/`304` behavior has been tested; `304` preserves cached events. A new ETag is committed only after the cycle's pages succeed, preventing a failed later page from being skipped on retry.
 - Up to 100 records/page and three event pages per repository—the documented 300-event timeline window. Discovery is capped at 100 repository pages; an incomplete catalog is not applied and automatic discovery stops at that cap.
@@ -137,7 +175,7 @@ Automatic playback accepts only LIVE events with new unique database IDs that pa
 - Initial polls load the recent available window, not an exhaustive history. GitHub documents feed latency of **30 seconds to 6 hours** and a **30-day/300-event** timeline cap. Busy repos, long gaps, and pagination over changing data can miss events.
 - Startup/live-mode entry loads the newest **100 unique archived GitHub events**, ordered by source timestamp then event ID, not 100 repeated receipts. **Newer / Older** pages browse the archive with stable keyset cursors; each page contains at most 100 events and starts scrolled to the top. Live arrivals refresh page 1, never move an older page being read. Returning to page 1 shows the latest activity. Search, subscription filters, group counts and view facets apply to the loaded page, so fewer than 100 rows may be visible; use Older to continue. Disabled controls mark the ends. The separate background live/subscription cache still caps at 2,000 events; navigation keeps only the current page plus cursor bookmarks, not every visited page's payloads. Completed catalog discovery hides inaccessible repositories on every page, including an empty catalog; archive rows are never deleted.
 
-Feeds expose selected event types/actions, not every GitHub mutation. Dedicated resource collectors, authored-user feeds, webhooks, and archive-wide search/export remain future work. See the [data inventory](docs/github-data-inventory.md).
+Feeds expose selected event types/actions, not every GitHub mutation. Dedicated resource collectors, authored-user feeds, webhooks, and archive-wide search/export remain future work. See the [data inventory](docs/github-data-inventory.md) and [request-volume diagnosis](docs/github-request-diagnosis.md).
 
 ## SQLite event archive
 
@@ -163,7 +201,7 @@ An offline estimate using 20 bundled public captured payloads repeated into 10,0
 cargo run --locked --offline --example archive_size
 ```
 
-The existing startup diagnosis found zero receipts in the actual running SQLite archive and the legacy log. The received-event/reopen regression passed; no history was fabricated or imported, and no startup code fix was needed. That historical diagnosis used no UI launches or screenshots; current approved verification includes native captures, with restart checks still ongoing.
+The existing startup diagnosis found zero receipts in the actual running SQLite archive and the legacy log. The received-event/reopen regression passed; no history was fabricated or imported, and no startup code fix was needed. That historical diagnosis used no UI launches or screenshots. Later native verification covered restart restoration; current budget-footer native validation is incomplete and further UI testing requires fresh approval.
 
 ## Offline mocks
 

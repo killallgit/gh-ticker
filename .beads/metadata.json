@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "gh_ticker",
+  "project_id": "a463645d-df73-449b-8769-c0f2a285495f"
+}

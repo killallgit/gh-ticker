@@ -286,6 +286,8 @@ impl App {
             "GH Ticker — Controls"
         } else if self.debug_window == Some(id) {
             "GH Ticker — Debug"
+        } else if self.preferences.collapsed {
+            return format!("GH Ticker — {}", self.collapsed_event_label());
         } else {
             "GH Ticker"
         }
@@ -610,6 +612,47 @@ impl App {
         } else {
             "Offline mocks"
         }
+    }
+
+    fn collection_wait_status(&self, now: Clock) -> Option<String> {
+        if !self.preferences.activity_enabled || !self.preferences.live_github {
+            return None;
+        }
+        self.github.waiting_status(
+            &self.preferences.github,
+            self.preferences.poll_interval,
+            now,
+        )
+    }
+
+    fn collapsed_event_label(&self) -> String {
+        if !self.preferences.activity_enabled {
+            return "Paused".into();
+        }
+        let label = self.visible_events().first().map_or_else(
+            || "No activity to show".to_owned(),
+            |entry| entry.event.title(),
+        );
+        if self.preferences.live_github {
+            label
+        } else {
+            format!("Offline mocks · {label}")
+        }
+    }
+
+    fn footer_label(&self, now: Clock) -> String {
+        if self.preferences.collapsed {
+            return self.collapsed_event_label();
+        }
+        if let Some(waiting) = self.collection_wait_status(now) {
+            return waiting;
+        }
+        format!(
+            "{}/{} · {}",
+            self.visible_events().len(),
+            self.display_feed().events.len(),
+            self.source_label()
+        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1420,6 +1463,32 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_bar_names_the_latest_visible_event_and_keeps_honest_fallbacks() {
+        let mut app = app();
+        let now = Clock::now();
+        let newest = app.visible_events()[0].event.title();
+        app.preferences.collapsed = true;
+        assert_eq!(app.footer_label(now), format!("Offline mocks · {newest}"));
+        assert_eq!(
+            app.title(window::Id::unique()),
+            format!("GH Ticker — Offline mocks · {newest}")
+        );
+        app.preferences.live_github = true;
+        assert_eq!(app.footer_label(now), newest);
+        let repo = app.visible_events()[0].event.repository_id();
+        app.preferences.github.set_repository(repo, false);
+        let next = app.visible_events()[0].event.title();
+        assert_ne!(next, newest);
+        assert_eq!(app.footer_label(now), next);
+        app.query = "no-such-event-title-or-person".into();
+        assert_eq!(app.footer_label(now), "No activity to show");
+        app.preferences.activity_enabled = false;
+        assert_eq!(app.footer_label(now), "Paused");
+        app.preferences.collapsed = false;
+        assert!(app.footer_label(now).ends_with("Paused"));
+    }
+
+    #[test]
     fn sound_assignments_and_modes_survive_preferences_round_trip() {
         let mut app = app();
         app.assign_sound(SoundTarget::All, Some("global.wav".into()));
@@ -2206,6 +2275,64 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn footer_waiting_feedback_is_read_only_and_respects_source_controls() {
+        for known in [false, true] {
+            let mut app = app();
+            app.preferences.live_github = true;
+            let base = Clock::now();
+            app.github = LiveState::new(base);
+            let request = app
+                .github
+                .next_request(&app.preferences.github, app.preferences.poll_interval, base)
+                .unwrap();
+            app.github.finish(
+                request,
+                Ok(Response {
+                    status: 429,
+                    headers: if known {
+                        [("retry-after".into(), "90".into())].into()
+                    } else {
+                        Default::default()
+                    },
+                    body: Vec::new(),
+                }),
+                &mut app.data,
+                base,
+            );
+            let later = Clock {
+                monotonic: base.monotonic + Duration::from_secs(1),
+                wall: base.wall + Duration::from_secs(1),
+            };
+            let expected = if known {
+                "Resuming in 01:29"
+            } else {
+                "Waiting for GitHub"
+            };
+            for _ in 0..10 {
+                assert_eq!(app.footer_label(later), expected);
+                let _ = app.update(Message::Tick);
+                assert!(app.github_task.is_none());
+            }
+            app.preferences.collapsed = true;
+            assert_eq!(app.collection_wait_status(later).as_deref(), Some(expected));
+            app.preferences.collapsed = false;
+            let _ = app.update(Message::ActivityEnabled(false));
+            assert!(app.footer_label(later).ends_with("Paused"));
+            let _ = app.update(Message::ActivityEnabled(true));
+            assert_eq!(app.footer_label(later), expected);
+            let _ = app.update(Message::LiveGithub(false));
+            assert!(app.footer_label(later).ends_with("Offline mocks"));
+            let _ = app.update(Message::LiveGithub(true));
+            assert_eq!(app.footer_label(later), expected);
+            let _ = app.update(Message::RefreshGithub);
+            app.refresh_due = Some(Instant::now() - Duration::from_millis(1));
+            let _ = app.update(Message::Tick);
+            assert_eq!(app.footer_label(later), expected);
+            assert!(app.github_task.is_none());
+        }
     }
 
     #[test]

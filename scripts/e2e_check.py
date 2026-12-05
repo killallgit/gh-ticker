@@ -47,12 +47,21 @@ def helper(kind):
         status, body = 451, {"message": "Public E2E legal restriction fixture"}
     else:
         status, body = 500, {"message": "Unexpected fixture endpoint"}
+    budget = os.environ.get("GH_TICKER_UI_BUDGET")
+    headers = "X-RateLimit-Remaining: 4999\r\n"
+    if budget:
+        require(path == "/user", "Budget fixture must not dispatch beyond account check")
+        headers = "X-RateLimit-Remaining: 0\r\n"
+        if budget == "known":
+            headers += f"X-RateLimit-Reset: {int(time.time()) + 300}\r\n"
+        else:
+            status, body = 429, {"message": "Budget reset timing unknown"}
     with (root / "requests.jsonl").open("a") as log:
         log.write(json.dumps({"timestamp": time.time(), "monotonic": time.monotonic(),
                               "endpoint": endpoint, "status": status,
                               "conditional": conditional}) + "\n")
     print(f"HTTP/2 {status}\r\nETag: e2e-events\r\nX-Poll-Interval: 1\r\n"
-          "X-RateLimit-Remaining: 4999\r\n\r\n", end="")
+          f"{headers}\r\n", end="")
     if body is not None:
         print(json.dumps(body))
     return 1 if status >= 400 else 0
@@ -111,7 +120,12 @@ def run_gui(repo, env, number):
             raise
     text = log.read_text(errors="replace")
     require(result == 0, f"Run {number} exited {result}; see {log}\n{text[-6000:]}")
-    if number < 3:
+    if env.get("GH_TICKER_UI_BUDGET"):
+        scenario = env["GH_TICKER_UI_BUDGET"]
+        for suffix in ("", "-later", "-bar"):
+            require(f"Captured budget-{scenario}{suffix}:" in text,
+                    f"Missing budget capture; see {log}")
+    elif number < 3:
         require(text.count("Captured ") == 20,
                 f"Run {number}: expected 20 captures; see {log}")
         for capture in ("debug", "settings-after-debug-close", "debug-conditional-and-451"):
@@ -160,6 +174,7 @@ def main():
                                         for i in range(4410)))
         env = os.environ.copy()
         env.pop("GH_TICKER_UI_SHORT", None)
+        env.pop("GH_TICKER_UI_BUDGET", None)
         env.update(PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
                    GH_TICKER_UI_LIVE_FIXTURES="1", GH_TICKER_UI_ARCHIVE=str(root / "events.sqlite3"),
                    GH_TICKER_UI_SOUND=str(sound), GH_TICKER_E2E_ROOT=str(root),
@@ -183,9 +198,18 @@ def main():
         env["GH_TICKER_UI_SHORT"] = "1"
         run_gui(repo, env, 3)
         require(len(records(audio_log)) == 1, "Short run unexpectedly played sound")
+        env.pop("GH_TICKER_UI_SHORT")
+        for number, scenario in ((4, "known"), (5, "unknown")):
+            env["GH_TICKER_UI_BUDGET"] = scenario
+            before = len(records(request_log))
+            run_gui(repo, env, number)
+            requests = records(request_log)[before:]
+            require(len(requests) == 1 and requests[0]["endpoint"] == "/user",
+                    f"Budget wait dispatched extra requests: {requests}")
+            summaries.append(f"budget {scenario}: one request, expanded + collapsed captures")
     print("PASS: " + "; ".join(summaries))
     print("Archive: 4 receipts / 2 unique IDs; sound: 1 across restart; short ticker: <400px.")
-    print("Logs: /tmp/gh-ticker-e2e-run{1,2,3}.log; public captures: /tmp/gh-ticker-visual")
+    print("Logs: /tmp/gh-ticker-e2e-run{1,2,3,4,5}.log; public captures: /tmp/gh-ticker-visual")
     print("Temporary fixtures, request/audio logs, WAV and database removed.")
 
 
@@ -195,5 +219,5 @@ if __name__ == "__main__":
     try:
         main()
     except (AssertionError, OSError, subprocess.TimeoutExpired) as error:
-        print(f"FAIL: {error}\nGUI output: /tmp/gh-ticker-e2e-run{{1,2,3}}.log", file=sys.stderr)
+        print(f"FAIL: {error}\nGUI output: /tmp/gh-ticker-e2e-run{{1,2,3,4,5}}.log", file=sys.stderr)
         sys.exit(1)
