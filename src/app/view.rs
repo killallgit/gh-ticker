@@ -6,18 +6,20 @@ use gh_ticker::sources::github::{
 use iced::{
     Alignment, Color, Element, Length, Point, mouse,
     widget::{
-        button, checkbox, column, container, mouse_area, pick_list, row, rule::horizontal,
-        scrollable, sensor, svg, text, text_input, toggler, tooltip,
+        button, column, container, mouse_area, pick_list, row, rule::horizontal, scrollable,
+        sensor, svg, text, text_input, toggler, tooltip,
     },
 };
 use std::collections::BTreeMap;
 
+use super::components::{search, selection_row, tab_style, table_header, theme};
 use super::{
-    App, BAR_HEIGHT, FEED_SCROLL_ID, HISTORY_PAGE_SIZE, Message, Page, SubscriptionTab, arrival,
-    event_icon,
+    App, BAR_HEIGHT, FEED_SCROLL_ID, FilterAction, HISTORY_PAGE_SIZE, Message, Page,
+    SubscriptionTab, arrival, event_icon,
+    subscription_control::{self, action, check, eye, focusable},
 };
 use gh_ticker::sources::github::drilldown::{Grouping, groups};
-use gh_ticker::window_layout::{ContentPart, FOOTER_HEIGHT, Surface};
+use gh_ticker::window_layout::{ContentPart, FOOTER_HEIGHT, OUTER_INSET, Surface};
 
 const INK: Color = Color::from_rgb8(231, 237, 245);
 const MUTED: Color = Color::from_rgb8(164, 180, 200);
@@ -30,6 +32,24 @@ const GROUND: Color = Color::from_rgb8(17, 25, 35);
 const ERROR: Color = Color::from_rgb8(255, 170, 160);
 const COUNT_WIDTH: f32 = 40.0;
 
+// Disabled siblings remain in the counts, but cannot make a bulk toggle
+// permanently mixed or prevent a reachable watch-off action.
+struct OwnerToggleState {
+    shown: bool,
+    mixed: bool,
+    watch_on: bool,
+}
+
+impl OwnerToggleState {
+    fn new(shown: usize, eligible: usize, watched: usize) -> Self {
+        Self {
+            shown: eligible > 0 && shown == eligible,
+            mixed: shown > 0 && shown < eligible,
+            watch_on: watched == 0,
+        }
+    }
+}
+
 fn compact_tooltip<'a>(
     content: impl Into<Element<'a, Message>>,
     label: impl Into<iced::widget::Text<'a>>,
@@ -40,21 +60,34 @@ fn compact_tooltip<'a>(
 
 impl App {
     pub fn view(&self, id: iced::window::Id) -> Element<'_, Message> {
-        if self.debug_window == Some(id) {
+        let content = if self.debug_window == Some(id) {
             self.debug_view()
-        } else if self.controls_window == Some(id) {
-            self.controls_view()
         } else if self.window == Some(id) {
             self.ticker_view()
         } else {
             container(text("")).into()
-        }
+        };
+        let inset = if self.window == Some(id) {
+            0.0
+        } else {
+            OUTER_INSET
+        };
+        container(content)
+            .padding(inset)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(GROUND.into()),
+                text_color: Some(INK),
+                ..Default::default()
+            })
+            .into()
     }
 
     fn ticker_view(&self) -> Element<'_, Message> {
         let collapsed = self.preferences.collapsed;
         let content = if collapsed {
-            column![self.status_footer(true)]
+            column![container(self.status_footer(true)).padding(OUTER_INSET)]
         } else {
             let drag = mouse_area(container(text("")).width(Length::Fill).height(BAR_HEIGHT))
                 .on_press(Message::Drag)
@@ -63,8 +96,10 @@ impl App {
                 row![
                     drag,
                     compact_tooltip(
-                        button(text("-").size(16))
-                            .padding([2, 10])
+                        button(text("-").size(14))
+                            .width(BAR_HEIGHT)
+                            .height(BAR_HEIGHT)
+                            .padding(0)
                             .on_press(Message::ToggleCollapsed)
                             .style(button::text),
                         "Collapse",
@@ -78,7 +113,27 @@ impl App {
                 background: Some(HEADER.into()),
                 ..Default::default()
             });
-            column![drag_bar, self.activity_feed(), self.status_footer(false)]
+            column![
+                drag_bar,
+                subscription_control::focus_scope(
+                    container(column![
+                        self.context_header(),
+                        match self.page {
+                            Page::Activity => self.activity_feed(),
+                            Page::Subscriptions => self.subscriptions_page(),
+                            Page::Settings => self.application_settings(),
+                        },
+                        self.status_footer(false)
+                    ])
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: OUTER_INSET,
+                        bottom: OUTER_INSET,
+                        left: OUTER_INSET,
+                    })
+                    .height(Length::Fill)
+                ),
+            ]
         };
         container(content)
             .width(Length::Fill)
@@ -94,7 +149,11 @@ impl App {
     fn status_footer(&self, collapsed: bool) -> Element<'_, Message> {
         let height = if collapsed { BAR_HEIGHT } else { FOOTER_HEIGHT };
         let now = super::Clock::now();
-        let label = self.footer_label(now);
+        let label = if collapsed {
+            self.collapsed_event_label()
+        } else {
+            self.collection_wait_status(now).unwrap_or_default()
+        };
         let status: Element<'_, Message> = if collapsed {
             let title = container(
                 text(label)
@@ -126,7 +185,6 @@ impl App {
             text(label).size(10).color(MUTED).width(Length::Fill).into()
         };
         let mut controls = row![].spacing(5).align_y(Alignment::Center);
-        controls = controls.push(status);
         if self.warning.is_some()
             || self.save_warning.is_some()
             || self.archive_warning.is_some()
@@ -140,6 +198,7 @@ impl App {
                     .style(button::text),
             );
         }
+        controls = controls.push(status);
         if collapsed {
             controls = controls.push(compact_tooltip(
                 button(text("+").size(15))
@@ -147,15 +206,6 @@ impl App {
                     .on_press(Message::ToggleCollapsed)
                     .style(button::text),
                 "Expand",
-                tooltip::Position::Top,
-            ));
-        } else {
-            controls = controls.push(compact_tooltip(
-                button(text("Fit").size(10))
-                    .padding([4, 7])
-                    .on_press(Message::FitContent)
-                    .style(button::text),
-                "Fit height to content",
                 tooltip::Position::Top,
             ));
         }
@@ -175,8 +225,8 @@ impl App {
         ));
         if !collapsed {
             let origin = Point::new(
-                self.actual_size.width - FOOTER_INSET - GRIP_SIZE,
-                self.actual_size.height - (FOOTER_HEIGHT - 1.0 + GRIP_SIZE) / 2.0,
+                self.actual_size.width - OUTER_INSET - FOOTER_INSET - GRIP_SIZE,
+                self.actual_size.height - OUTER_INSET - (FOOTER_HEIGHT - 1.0 + GRIP_SIZE) / 2.0,
             );
             controls = controls.push(compact_tooltip(
                 mouse_area(
@@ -213,36 +263,6 @@ impl App {
     fn activity_feed(&self) -> Element<'_, Message> {
         let matches = self.visible_events();
         let now = chrono::Local::now();
-        let mut search = row![
-            compact_tooltip(
-                button(
-                    svg(svg::Handle::from_memory(
-                        include_bytes!("../../assets/filter.svg").as_slice()
-                    ))
-                    .width(16)
-                    .height(16)
-                )
-                .padding(6)
-                .style(button::text)
-                .on_press(Message::Subscriptions),
-                "Subscriptions",
-                tooltip::Position::Bottom,
-            ),
-            text_input("Filter title, repo, person, or type…", &self.query)
-                .on_input(Message::Filter)
-                .style(search_style)
-                .size(12)
-                .padding([10, 12]),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        if !self.query.is_empty() {
-            search = search.push(
-                button(text("Clear").size(12))
-                    .on_press(Message::Filter(String::new()))
-                    .style(button::text),
-            );
-        }
         let mut entries = column![].spacing(0);
         for item in matches.iter().filter(|_| self.grouping == Grouping::All) {
             let event = &item.event;
@@ -258,18 +278,39 @@ impl App {
                     tooltip::Position::Top,
                 ),
                 column![
-                    text(event.title()).size(13),
-                    text(event.repository_name()).size(10).color(MUTED),
+                    text(event.title()).size(13).width(Length::Fill),
+                    row![
+                        text(event.repository_name())
+                            .size(11)
+                            .color(MUTED)
+                            .width(Length::Fill),
+                        compact_tooltip(
+                            text(format!(
+                                "{}{}",
+                                if event.occurred_at().is_none() {
+                                    "Observed "
+                                } else {
+                                    ""
+                                },
+                                gh_ticker::event_time::detail_label(event.sort_at(), &now)
+                            ))
+                            .size(11)
+                            .color(INK),
+                            text(gh_ticker::event_time::tooltip(event, item.origin)),
+                            tooltip::Position::Top,
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
+                .extend(event.source_updated_at().map(|updated| {
+                    text(format!("Source updated {updated}"))
+                        .size(11)
+                        .color(MUTED)
+                        .into()
+                }))
                 .spacing(4)
                 .width(Length::Fill),
-                compact_tooltip(
-                    text(gh_ticker::event_time::label(event.created_at(), &now))
-                        .size(11)
-                        .color(MUTED),
-                    text(format!("{} · {}", item.origin.label(), event.created_at())),
-                    tooltip::Position::Top,
-                ),
             ]
             .spacing(10);
             let entry: Element<'_, Message> = column![
@@ -280,7 +321,10 @@ impl App {
             let entry = match self.arrivals.get(event.id()) {
                 Some(start) => arrival::reveal(
                     entry,
-                    start.elapsed().as_secs_f32() / arrival::DURATION.as_secs_f32(),
+                    std::time::Instant::now()
+                        .saturating_duration_since(*start)
+                        .as_secs_f32()
+                        / arrival::DURATION.as_secs_f32(),
                 ),
                 None => entry,
             };
@@ -345,43 +389,6 @@ impl App {
         } else {
             entries.into()
         };
-        let mut toolbar = column![
-            container(search).padding(iced::Padding {
-                bottom: 6.0,
-                ..Default::default()
-            }),
-            self.grouping_tabs(),
-            self.view_facets(),
-        ]
-        .spacing(6);
-        if let Some(history) = &self.history {
-            toolbar = toolbar.push(compact_tooltip(
-                row![
-                    text(format!(
-                        "Page {} · {HISTORY_PAGE_SIZE}/page",
-                        history.previous.len() + 1
-                    ))
-                    .size(10)
-                    .color(MUTED)
-                    .width(Length::Fill),
-                    button(text("Newer").size(11))
-                        .padding([4, 7])
-                        .style(button::secondary)
-                        .on_press_maybe(
-                            (!history.previous.is_empty()).then_some(Message::NewerEvents)
-                        ),
-                    button(text("Older").size(11))
-                        .padding([4, 7])
-                        .style(button::secondary)
-                        .on_press_maybe(history.next.as_ref().map(|_| Message::OlderEvents)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                "Search, filters and group counts apply to this page",
-                tooltip::Position::Bottom,
-            ));
-        }
-        let feed_toolbar = container(toolbar).padding([6, 10]);
         // Measure the natural empty-state height, not the full centered viewport, for Fit.
         let body = measured(body, Surface::Stream, ContentPart::Body);
         let content: Element<'_, Message> = if matches.is_empty() {
@@ -396,30 +403,7 @@ impl App {
                 .height(Length::Fill)
                 .into()
         };
-        column![
-            measured(feed_toolbar, Surface::Stream, ContentPart::Toolbar),
-            content,
-        ]
-        .height(Length::Fill)
-        .into()
-    }
-
-    fn grouping_tabs(&self) -> Element<'_, Message> {
-        let mut tabs = row![].spacing(6);
-        for (grouping, label) in [
-            (Grouping::All, "All events"),
-            (Grouping::Repositories, "By repo"),
-            (Grouping::EventTypes, "By type"),
-            (Grouping::People, "By person"),
-        ] {
-            tabs = tabs.push(
-                button(text(label).size(12))
-                    .padding([6, 9])
-                    .on_press(Message::GroupBy(grouping))
-                    .style(move |_, status| tab_style(grouping == self.grouping, status)),
-            );
-        }
-        container(tabs).align_right(Length::Fill).into()
+        content
     }
 
     fn view_facets(&self) -> Element<'_, Message> {
@@ -470,61 +454,90 @@ impl App {
         controls.into()
     }
 
-    fn controls_view(&self) -> Element<'_, Message> {
+    fn context_header(&self) -> Element<'_, Message> {
+        let (placeholder, query, on_input): (&str, &str, fn(String) -> Message) = match self.page {
+            Page::Activity => (
+                "Search activity: title, repo, person, or type…",
+                &self.query,
+                Message::Filter,
+            ),
+            Page::Subscriptions => (
+                match self.subscription_tab {
+                    SubscriptionTab::Repositories => "Search filters: repositories…",
+                    SubscriptionTab::Types => "Search filters: event types…",
+                    SubscriptionTab::People => "Search filters: seen actors…",
+                },
+                &self.subscription_query,
+                Message::SubscriptionQuery,
+            ),
+            Page::Settings => (
+                "Search settings (highlights; all controls stay visible)…",
+                &self.settings_query,
+                Message::SettingsQuery,
+            ),
+        };
+        let mut search = row![search(placeholder, query, on_input)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if !query.is_empty() {
+            search = search.push(action(
+                button(text("Clear").size(12)).style(button::text),
+                on_input(String::new()),
+            ));
+        }
         let mut tabs = row![].spacing(6).align_y(Alignment::Center);
+        if self.controls_page().is_some() {
+            tabs = tabs.push(action(
+                button(text("Back to activity").size(11))
+                    .padding([6, 4])
+                    .style(button::text),
+                Message::Back,
+            ));
+        }
         for (page, label, message) in [
             (Page::Subscriptions, "Filters", Message::Subscriptions),
             (Page::Settings, "Settings", Message::Settings),
         ] {
-            tabs = tabs.push(
+            tabs = tabs.push(action(
                 button(text(label).size(12))
                     .padding([6, 9])
-                    .on_press(message)
                     .style(move |_, status| tab_style(self.page == page, status)),
-            );
+                message,
+            ));
         }
-        let header = row![
-            container(tabs).width(Length::Fill),
-            compact_tooltip(
-                button(
-                    svg(svg::Handle::from_memory(
-                        include_bytes!("../../assets/close.svg").as_slice()
-                    ))
-                    .width(14)
-                    .height(14)
-                )
-                .padding(6)
-                .style(button::text)
-                .on_press(Message::Back),
-                "Close controls",
-                tooltip::Position::Bottom,
-            ),
-        ]
-        .align_y(Alignment::Center);
-        let body = match self.page {
-            Page::Subscriptions => self.subscriptions_page(),
-            Page::Settings => self.application_settings(),
-            Page::Activity => container(text("")).into(),
-        };
-        container(
-            column![
-                measured(
-                    container(header).padding([8, 10]),
-                    self.surface(),
-                    ContentPart::SettingsHeader,
-                ),
-                body,
-            ]
-            .height(Length::Fill),
+        let mut header = column![search, tabs].spacing(4);
+        if self.page == Page::Activity
+            && let Some(repo) = self
+                .discovery_notices
+                .first(&self.data.repositories, &self.preferences.github)
+        {
+            header = header.push(super::inline_notice::inline_notice(
+                format!("New repository: {}.", repo.full_name),
+                super::discovery_notice::can_watch(repo, &self.preferences.github).then_some((
+                    Message::WatchDiscovery(repo.id),
+                    "Start collecting repository activity",
+                )),
+                Message::DismissDiscovery(repo.id),
+            ));
+        }
+        if self.page == Page::Activity && self.drill.is_active() {
+            header = header.push(self.view_facets());
+        }
+        if self.page == Page::Settings
+            && !self.settings_query.trim().is_empty()
+            && self.settings_match_count == Some(0)
+        {
+            header = header.push(text("No matching settings").size(11).color(MUTED));
+        }
+        measured(
+            container(header).padding([6, 10]),
+            self.surface(),
+            if self.page == Page::Activity {
+                ContentPart::Toolbar
+            } else {
+                ContentPart::SettingsHeader
+            },
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(GROUND.into()),
-            text_color: Some(INK),
-            ..Default::default()
-        })
-        .into()
     }
 
     fn subscriptions_page(&self) -> Element<'_, Message> {
@@ -534,12 +547,12 @@ impl App {
             (SubscriptionTab::Types, "Event types"),
             (SubscriptionTab::People, "People"),
         ] {
-            tabs = tabs.push(
+            tabs = tabs.push(action(
                 button(text(label).size(12))
                     .padding([6, 9])
-                    .on_press(Message::OpenTab(tab))
                     .style(move |_, status| tab_style(self.subscription_tab == tab, status)),
-            );
+                Message::OpenTab(tab),
+            ));
         }
         column![
             container(tabs).align_right(Length::Fill).padding([8, 10]),
@@ -551,11 +564,6 @@ impl App {
 
     fn subscription_filters(&self) -> Element<'_, Message> {
         let query = self.subscription_query.trim().to_lowercase();
-        let placeholder = match self.subscription_tab {
-            SubscriptionTab::Repositories => "Search repositories…",
-            SubscriptionTab::Types => "Search event types…",
-            SubscriptionTab::People => "Search seen actors…",
-        };
         let mut choices = column![].spacing(0);
         let kinds = self.data.event_types();
         let mut counts: BTreeMap<u64, BTreeMap<&str, usize>> = BTreeMap::new();
@@ -570,7 +578,22 @@ impl App {
         let mut enabled = 0;
         match self.subscription_tab {
             SubscriptionTab::Repositories => {
-                for owner in group_repositories(&self.data.repositories, &query) {
+                // Filter the local catalog before grouping, but aggregate owner state
+                // against the complete catalog in owner_tree_row.
+                let catalog: Vec<_> = self
+                    .data
+                    .repositories
+                    .iter()
+                    .filter(|repo| {
+                        self.show_disabled
+                            || self
+                                .preferences
+                                .github
+                                .repository_participating(repo.id, &repo.full_name)
+                    })
+                    .cloned()
+                    .collect();
+                for owner in group_repositories(&catalog, &query) {
                     matching += owner.matching.len();
                     enabled += owner
                         .matching
@@ -616,7 +639,7 @@ impl App {
                         .data
                         .events
                         .iter()
-                        .filter(|item| item.event.actor().id == actor.id)
+                        .filter(|item| item.event.actor().is_some_and(|known| known.id == actor.id))
                         .count();
                     let id = actor.id;
                     choices =
@@ -626,20 +649,15 @@ impl App {
                 }
             }
         }
-        let scope = if query.is_empty() { "all" } else { "matches" };
-        let mut show = button(text(format!("Show {scope}")).size(12)).style(button::text);
-        let mut hide = button(text(format!("Hide {scope}")).size(12)).style(button::text);
-        if matching > 0 {
-            show = show.on_press(Message::BulkSelection(true));
-            hide = hide.on_press(Message::BulkSelection(false));
-        }
+        let catalog_matches = self.matching_repositories().count();
         let body: Element<'_, Message> = if matching == 0 {
             container(
                 column![
                     text("No matches").size(12),
-                    button(text("Clear").size(11))
-                        .on_press(Message::SubscriptionQuery(String::new()))
-                        .style(button::secondary),
+                    action(
+                        button(text("Clear").size(11)).style(button::secondary),
+                        Message::SubscriptionQuery(String::new()),
+                    ),
                 ]
                 .spacing(4),
             )
@@ -651,11 +669,14 @@ impl App {
         };
         let note = match self.subscription_tab {
             SubscriptionTab::Repositories => {
-                "Owner checkbox affects all its repos, regardless of search."
+                "Owner check/eye controls are owner-wide, independent of search. Hide changes display only; Unwatch stops app-local collection, preserving display/history—not GitHub's watch setting. Show disabled only reveals rows. Event-type filters affect display only, not API usage."
             }
-            SubscriptionTab::People => "Seen actors only—not account-wide subscriptions.",
-            _ if self.preferences.live_github => "Counts refer to retained events in this session.",
-            _ => "Counts refer to saved samples, not live activity.",
+            SubscriptionTab::People => {
+                "People filters affect display only, not API usage or stored activity. Seen actors only; not account-wide subscriptions."
+            }
+            SubscriptionTab::Types => {
+                "Event-type filters affect display only, not API usage or stored activity."
+            }
         };
         let save_status = if self.store.is_none() {
             "Session-only settings; saving is disabled."
@@ -664,48 +685,35 @@ impl App {
         } else {
             "Saved automatically"
         };
-        let toolbar = container(
-            column![
-                text_input(placeholder, &self.subscription_query)
-                    .on_input(Message::SubscriptionQuery)
-                    .style(search_style)
-                    .size(12)
-                    .padding([10, 12]),
-                row![
-                    text(format!("{enabled}/{matching} enabled"))
-                        .size(10)
-                        .color(MUTED)
-                        .width(Length::Fill),
-                    show,
-                    hide
-                ]
-                .align_y(Alignment::Center)
-                .spacing(4),
+        let mut filter_controls = column![
+            row![
+                text(format!("{enabled}/{matching} shown"))
+                    .size(10)
+                    .color(MUTED)
+                    .width(Length::Fill),
+                self.subscription_actions(),
             ]
-            .spacing(8),
-        )
-        .padding([4, 10]);
+            .align_y(if self.filter_actions_open {
+                Alignment::Start
+            } else {
+                Alignment::Center
+            })
+            .spacing(4),
+        ]
+        .spacing(8);
+        if self.subscription_tab == SubscriptionTab::Repositories {
+            filter_controls = filter_controls.push(
+                text(format!("{catalog_matches} repository matches, including disabled. To target one repository, search its full name and check this count. Enable/Disable also affects owners whose names match; use an owner query (or clear search) to re-enable a disabled parent."))
+                    .size(10).color(MUTED),
+            );
+        }
+        let toolbar = container(filter_controls).padding([4, 10]);
         let heading = match self.subscription_tab {
             SubscriptionTab::Repositories => "Owner / repository / event type",
             SubscriptionTab::Types => "Event type",
             SubscriptionTab::People => "Person",
         };
-        let toolbar = column![
-            toolbar,
-            container(
-                row![
-                    text(heading).size(10).color(MUTED).width(Length::Fill),
-                    text(self.count_noun())
-                        .size(10)
-                        .color(MUTED)
-                        .width(COUNT_WIDTH)
-                        .align_x(iced::alignment::Horizontal::Right),
-                ]
-                .spacing(6)
-            )
-            .padding([6, 12]),
-            horizontal(1)
-        ];
+        let toolbar = column![toolbar, table_header(heading, self.count_noun())];
         let note = container(
             column![
                 text(note).size(10).color(MUTED),
@@ -731,6 +739,65 @@ impl App {
         .into()
     }
 
+    fn subscription_action_options(&self) -> Vec<FilterAction> {
+        let matches = !self.subscription_query.trim().is_empty();
+        let mut options = vec![FilterAction::Show(matches), FilterAction::Hide(matches)];
+        if self.subscription_tab == SubscriptionTab::Repositories {
+            options.extend([
+                FilterAction::Unwatch(matches),
+                FilterAction::Enable(matches),
+                FilterAction::Disable(matches),
+                FilterAction::ShowDisabled(!self.show_disabled),
+            ]);
+        }
+        options
+    }
+
+    fn subscription_actions(&self) -> Element<'_, Message> {
+        let mut menu = column![action(
+            button(
+                text(if self.filter_actions_open {
+                    "Close actions"
+                } else {
+                    "Actions"
+                })
+                .size(12)
+            )
+            .padding([6, 10]),
+            Message::ToggleFilterActions,
+        )]
+        .align_x(Alignment::End)
+        .spacing(2);
+        if self.filter_actions_open {
+            let mut choices = column![].spacing(0);
+            for choice in self.subscription_action_options() {
+                choices = choices.push(action(
+                    button(container(text(choice.to_string()).size(12)).width(Length::Fill))
+                        .width(Length::Fill)
+                        .padding([6, 10])
+                        .style(button::text),
+                    Message::FilterAction(choice),
+                ));
+            }
+            menu =
+                menu.push(
+                    container(choices)
+                        .padding(2)
+                        .width(180)
+                        .style(|_| container::Style {
+                            background: Some(HEADER.into()),
+                            border: iced::Border {
+                                color: MUTED.scale_alpha(0.4),
+                                width: 1.0,
+                                radius: 3.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                );
+        }
+        menu.into()
+    }
+
     fn owner_tree_row(
         &self,
         owner: OwnerGroup<'_>,
@@ -738,27 +805,41 @@ impl App {
         counts: &BTreeMap<u64, BTreeMap<&str, usize>>,
     ) -> Element<'_, Message> {
         let expanded = self.preferences.expanded_owners.contains(&owner.key);
-        let selected = owner
+        let filters = &self.preferences.github;
+        let all: Vec<_> = self
+            .data
             .repositories
             .iter()
-            .filter(|repo| {
-                self.preferences
-                    .github
-                    .repository_allowed(repo.id, &repo.full_name)
-            })
+            .filter(|repo| repo.owner().eq_ignore_ascii_case(&owner.key))
+            .collect();
+        let selected = all
+            .iter()
+            .filter(|repo| filters.repository_allowed(repo.id, &repo.full_name))
             .count();
-        let total = owner.repositories.len();
-        let count: usize = owner
-            .repositories
+        let watched = all
+            .iter()
+            .filter(|repo| filters.repository_watched(repo.id, &repo.full_name))
+            .count();
+        let participating = filters.owner_participating(&owner.key);
+        let total = all.len();
+        let eligible = all
+            .iter()
+            .filter(|repo| filters.repository_participating(repo.id, &repo.full_name))
+            .count();
+        let count: usize = all
             .iter()
             .filter_map(|repo| counts.get(&repo.id))
             .flat_map(|counts| counts.values())
             .sum();
         let key = owner.key.clone();
-        let mut description = format!("{selected}/{total} repos enabled");
-        if selected > 0 && selected < total {
-            description.push_str(" · mixed");
-        }
+        let toggle = OwnerToggleState::new(selected, eligible, watched);
+        let display_mixed = toggle.mixed;
+        let watch_mixed = watched > 0 && watched < total;
+        let mut description = format!(
+            "{selected}/{total} shown{} · {watched}/{total} watched{}",
+            if display_mixed { " · mixed" } else { "" },
+            if watch_mixed { " · mixed" } else { "" }
+        );
         if owner.matching.len() != total {
             description.push_str(&format!(" · {} matches", owner.matching.len()));
         }
@@ -767,25 +848,40 @@ impl App {
                 column![
                     row![
                         compact_tooltip(
-                            checkbox(selected == total)
-                                .label(format!("{} ({selected}/{total})", owner.owner))
-                                .on_toggle(move |enabled| Message::Owner(key.clone(), enabled))
-                                .size(16)
-                                .text_size(13)
-                                .spacing(6)
-                                .width(Length::Fill),
-                            text(description),
+                            display_check(
+                                format!(
+                                    "{} · {selected}/{total} shown · {watched}/{total} watched",
+                                    owner.owner
+                                ),
+                                toggle.shown,
+                                display_mixed,
+                                watched > 0,
+                                participating,
+                                move |shown| Message::Owner(key.clone(), shown),
+                            ),
+                            text(format!(
+                                "{}. {description}",
+                                display_action(toggle.shown, display_mixed)
+                            )),
                             tooltip::Position::Top,
                         ),
-                        button(text(if expanded { "-" } else { "+" }).size(14))
-                            .style(button::text)
-                            .padding([1, 6])
-                            .on_press(Message::ExpandOwner(owner.key)),
+                        action(
+                            button(text(if expanded { "-" } else { "+" }).size(14))
+                                .style(button::text)
+                                .padding([1, 6]),
+                            Message::ExpandOwner(owner.key.clone()),
+                        ),
                         text(count.to_string())
                             .size(11)
                             .color(MUTED)
                             .width(COUNT_WIDTH)
                             .align_x(iced::alignment::Horizontal::Right),
+                        watch_control(
+                            watched == total,
+                            watch_mixed,
+                            participating,
+                            Message::OwnerWatch(owner.key.clone(), toggle.watch_on)
+                        ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -809,31 +905,46 @@ impl App {
         counts: Option<&BTreeMap<&str, usize>>,
     ) -> Element<'_, Message> {
         let id = repo.id;
+        let participating = self
+            .preferences
+            .github
+            .repository_participating(id, &repo.full_name);
+        let watched = self
+            .preferences
+            .github
+            .repository_watched(id, &repo.full_name);
         let expanded = self.preferences.expanded_repositories.contains(&id);
         let count: usize = counts.map(|counts| counts.values().sum()).unwrap_or(0);
         let mut rows = column![
             container(
                 row![
-                    checkbox(
+                    display_check(
+                        repo.name().to_owned(),
                         self.preferences
                             .github
-                            .repository_allowed(id, &repo.full_name)
-                    )
-                    .label(repo.name().to_owned())
-                    .on_toggle(move |enabled| Message::Repository(id, enabled))
-                    .size(15)
-                    .text_size(12)
-                    .spacing(6)
-                    .width(Length::Fill),
-                    button(text(if expanded { "-" } else { "+" }).size(14))
-                        .style(button::text)
-                        .padding([1, 6])
-                        .on_press(Message::ExpandRepository(id)),
+                            .repository_allowed(id, &repo.full_name),
+                        false,
+                        watched,
+                        participating,
+                        move |shown| Message::Repository(id, shown),
+                    ),
+                    action(
+                        button(text(if expanded { "-" } else { "+" }).size(14))
+                            .style(button::text)
+                            .padding([1, 6]),
+                        Message::ExpandRepository(id),
+                    ),
                     text(count.to_string())
                         .size(11)
                         .color(MUTED)
                         .width(COUNT_WIDTH)
                         .align_x(iced::alignment::Horizontal::Right),
+                    watch_control(
+                        watched,
+                        false,
+                        participating,
+                        Message::RepositoryWatch(id, !watched)
+                    ),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -849,12 +960,14 @@ impl App {
             rows = rows.push(
                 container(
                     row![
-                        button(text("Show types").size(11))
-                            .style(button::text)
-                            .on_press(Message::RepositoryKinds(id, true)),
-                        button(text("Hide types").size(11))
-                            .style(button::text)
-                            .on_press(Message::RepositoryKinds(id, false)),
+                        action(
+                            button(text("Show types").size(11)).style(button::text),
+                            participating.then_some(Message::RepositoryKinds(id, true)),
+                        ),
+                        action(
+                            button(text("Hide types").size(11)).style(button::text),
+                            participating.then_some(Message::RepositoryKinds(id, false)),
+                        ),
                     ]
                     .spacing(6),
                 )
@@ -881,17 +994,14 @@ impl App {
                 rows = rows.push(
                     container(
                         row![
-                            checkbox(selected)
-                                .label(label)
-                                .on_toggle(move |enabled| Message::RepositoryKind(
-                                    id,
-                                    kind.clone(),
-                                    enabled
-                                ))
-                                .size(14)
-                                .text_size(11)
-                                .spacing(6)
-                                .width(Length::Fill),
+                            display_check(
+                                label,
+                                selected,
+                                false,
+                                watched,
+                                participating,
+                                move |shown| Message::RepositoryKind(id, kind.clone(), shown)
+                            ),
                             text(count.to_string())
                                 .size(11)
                                 .color(MUTED)
@@ -921,25 +1031,41 @@ impl App {
         }
     }
 
+    fn setting<'a>(
+        &self,
+        label: &str,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        super::settings_search::row(&self.settings_query, label, content)
+    }
+
     fn sound_settings(&self) -> Element<'_, Message> {
         let sounds = &self.preferences.sounds;
         let mut content = column![
-            text("Sounds").size(13),
-            checkbox(sounds.enabled)
-                .label("Enable event sounds (off by default)")
-                .on_toggle(Message::SoundEnabled)
-                .text_size(12),
+            self.setting("Sounds", text("Sounds").size(13)),
+            self.setting("Enable event sounds (off by default)", settings_toggle(
+                "Enable event sounds (off by default)",
+                sounds.enabled,
+                Message::SoundEnabled,
+            )),
             text("Only new live events play sounds. Restored events and duplicate receipts never play.")
                 .size(11)
                 .color(MUTED),
-            pick_list(
-                [SoundMode::AllEvents, SoundMode::PerEventType],
-                Some(sounds.mode),
-                Message::SoundMode,
-            )
-            .text_size(12),
+            row![
+                self.setting("Sound mode", text("Sound mode").size(12)),
+                pick_list(
+                    [SoundMode::AllEvents, SoundMode::PerEventType],
+                    Some(sounds.mode),
+                    Message::SoundMode,
+                )
+                .text_size(12)
+                .padding([6, 10])
+                .width(180),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8);
+        .spacing(12);
         match sounds.mode {
             SoundMode::AllEvents => {
                 content = content.push(self.sound_path_row(SoundTarget::All));
@@ -956,7 +1082,7 @@ impl App {
                             text(kind.clone()).size(12).width(Length::Fill),
                             self.sound_path_row(SoundTarget::Kind(kind)),
                         ]
-                        .spacing(4),
+                        .spacing(6),
                     );
                 }
             }
@@ -981,28 +1107,42 @@ impl App {
         .unwrap_or_default();
         let has_path = !path.trim().is_empty();
         let input_target = target.clone();
-        row![
-            text_input("No sound assigned", &path)
-                .on_input(move |path| Message::SoundPath(input_target.clone(), path))
-                .size(12)
-                .width(Length::Fill),
-            button(text("Browse").size(12))
-                .on_press_maybe((!self.sound_picking).then(|| Message::PickSound(target.clone())))
-                .style(button::secondary),
-            button(text("Preview").size(12))
-                .on_press_maybe(
+        let label = match &target {
+            SoundTarget::All => "All event sounds: file Browse Preview Clear".to_owned(),
+            SoundTarget::Kind(kind) => format!("{kind} sound: file Browse Preview Clear"),
+        };
+        self.setting(
+            &label,
+            row![
+                text_input("No sound assigned", &path)
+                    .on_input(move |path| Message::SoundPath(input_target.clone(), path))
+                    .size(12)
+                    .padding([6, 10])
+                    .width(Length::Fill),
+                action(
+                    button(text("Browse").size(12))
+                        .padding([6, 10])
+                        .style(button::secondary),
+                    (!self.sound_picking).then(|| Message::PickSound(target.clone())),
+                ),
+                action(
+                    button(text("Preview").size(12))
+                        .padding([6, 10])
+                        .style(button::secondary),
                     (has_path && !self.sound_playing)
-                        .then(|| Message::PreviewSound(target.clone()))
-                )
-                .style(button::secondary),
-            button(text("Clear").size(12))
-                .on_press_maybe(has_path.then(|| Message::SoundPath(target, String::new())))
-                .style(button::text),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
+                        .then(|| Message::PreviewSound(target.clone())),
+                ),
+                action(
+                    button(text("Clear").size(12))
+                        .padding([6, 10])
+                        .style(button::text),
+                    has_path.then(|| Message::SoundPath(target, String::new())),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
     }
 
     fn application_settings(&self) -> Element<'_, Message> {
@@ -1013,26 +1153,108 @@ impl App {
             .filter(|item| item.origin == gh_ticker::sources::github::EventOrigin::Captured)
             .count();
         let synthetic = self.data.events.len() - captured;
-        let mut content = column![
-            toggler(self.preferences.activity_enabled).label("Activity enabled").on_toggle(Message::ActivityEnabled).text_size(12),
-            checkbox(self.preferences.live_github).label("Live GitHub through gh").on_toggle(Message::LiveGithub).text_size(12),
-            text(if self.preferences.live_github { self.github.status() } else { format!("{captured} captured and {synthetic} synthetic samples. No network requests.") }).size(11).color(MUTED),
-            text("GitHub CLI").size(13),
-            text("Uses your existing gh login for github.com. No separate token storage.").size(11).color(MUTED),
-            button(text("Refresh account and repositories").size(12)).padding([4,7]).on_press_maybe(self.preferences.live_github.then_some(Message::RefreshGithub)).style(button::secondary),
-            text("Overlay").size(13),
-            text("Drag the drag bar to move. Resize with edges or the resize grip; Fit restores automatic height. Startup returns to the activity feed; subscriptions and sizes are kept.").size(11).color(MUTED),
-            button(text("Open debug window").size(12)).padding([4,7]).on_press(Message::Debug).style(button::secondary),
-            button(text("Reset position").size(12)).padding([4,7]).on_press(Message::ResetPosition).style(button::secondary),
-        ].spacing(8);
+        let mut activity =
+            column![
+            self.setting("Activity & GitHub", text("Activity & GitHub").size(13)),
+            self.setting("Activity enabled", settings_toggle(
+                "Activity enabled",
+                self.preferences.activity_enabled,
+                Message::ActivityEnabled,
+            )),
+            self.setting("Live GitHub through gh", settings_toggle(
+                "Live GitHub through gh",
+                self.preferences.live_github,
+                Message::LiveGithub,
+            )),
+            text(if self.preferences.live_github {
+                self.github.status()
+            } else {
+                format!(
+                    "{captured} captured and {synthetic} synthetic samples. No network requests."
+                )
+            })
+            .size(11)
+            .color(MUTED),
+            row![
+                text("Uses your existing gh login for github.com. No separate token storage.")
+                    .size(11)
+                    .color(MUTED)
+                    .width(Length::Fill),
+                self.setting("Refresh account and repositories authentication login", action(
+                    button(text("Refresh account and repositories").size(12))
+                        .padding([6, 10])
+                        .style(button::secondary),
+                    self.preferences
+                        .live_github
+                        .then_some(Message::RefreshGithub),
+                )),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ]
+            .spacing(12);
         if self.preferences.live_github {
-            content = content.push(row![text("Minimum interval").size(13), pick_list(gh_ticker::sources::github::live::PollInterval::OPTIONS, Some(self.preferences.poll_interval), Message::PollInterval).text_size(13)].spacing(10).align_y(Alignment::Center))
-                .push(text(format!("Server intervals, rate limits, and queue length may slow polling. Feeds can lag 30s–6h. Shows {HISTORY_PAGE_SIZE} unique events/page with a separate 2,000-event cache; SQLite keeps all received payloads without pruning.")).size(12).color(MUTED));
+            activity = activity.push(
+                row![
+                    self.setting("Minimum interval polling", text("Minimum interval").size(12)),
+                    pick_list(
+                        gh_ticker::sources::github::live::PollInterval::OPTIONS,
+                        Some(self.preferences.poll_interval),
+                        Message::PollInterval,
+                    )
+                    .text_size(12)
+                    .padding([6, 10])
+                    .width(180),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .push(text(format!("Server intervals, rate limits, and queue length may slow polling. Feeds can lag 30s–6h. Shows the latest {HISTORY_PAGE_SIZE} unique events with a separate 2,000-event cache; SQLite keeps all received payloads without pruning.")).size(11).color(MUTED));
             if let Some(problem) = self.github.problem() {
-                content = content.push(text(problem).size(12).color(ERROR));
+                activity = activity.push(text(problem).size(12).color(ERROR));
             }
         }
-        content = content.push(text("Event archive: events.sqlite3 in the application data directory; --mock uses mock-events.sqlite3. Includes repeated receipts and may contain private activity. No automatic deletion.").size(11).color(MUTED));
+        let overlay = column![
+            self.setting("Overlay", text("Overlay").size(13)),
+            row![
+                text("Drag the drag bar to move. Resize with edges or the resize grip.")
+                    .size(11)
+                    .color(MUTED)
+                    .width(Length::Fill),
+                self.setting(
+                    "Reset position window geometry",
+                    action(
+                        button(text("Reset position").size(12))
+                            .padding([6, 10])
+                            .style(button::secondary),
+                        Message::ResetPosition,
+                    )
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            text("Startup returns to the activity feed; subscriptions and sizes are kept.")
+                .size(11)
+                .color(MUTED),
+        ]
+        .spacing(12);
+        let mut diagnostics = column![
+            row![
+                self.setting("Diagnostics & storage", text("Diagnostics & storage").size(13)),
+                self.setting("Open debug window errors", action(
+                    button(text("Open debug window").size(12))
+                        .padding([6, 10])
+                        .style(button::secondary),
+                    Message::Debug,
+                )),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            self.setting("Event archive SQLite storage privacy", text("Event archive: events.sqlite3 in the application data directory; --mock uses mock-events.sqlite3. Includes repeated receipts and may contain private activity. No automatic deletion.")
+                .size(11)
+                .color(MUTED)),
+        ]
+        .spacing(12);
         for warning in self
             .warning
             .iter()
@@ -1040,24 +1262,71 @@ impl App {
             .chain(self.archive_warning.iter())
             .chain(self.history_warning.iter())
         {
-            content = content.push(text(warning).size(12).color(ERROR));
+            diagnostics = diagnostics.push(text(warning).size(12).color(ERROR));
         }
-        content = content.push(self.sound_settings());
-        content = content.push(
-            button(text("Quit GH Ticker").size(12))
-                .padding([4, 7])
-                .on_press(Message::Quit)
-                .style(button::danger),
-        );
+        let content = column![
+            activity,
+            settings_separator(),
+            self.sound_settings(),
+            settings_separator(),
+            overlay,
+            settings_separator(),
+            diagnostics,
+            settings_separator(),
+            self.setting(
+                "Quit GH Ticker",
+                action(
+                    button(text("Quit GH Ticker").size(12).color(MUTED))
+                        .padding([6, 10])
+                        .style(button::text),
+                    Message::Quit,
+                )
+            ),
+        ]
+        // Twelve pixels either side of each rule separates sections by 24px.
+        .spacing(12)
+        .width(Length::Fill);
         scrollable(measured(
-            container(content).padding([6, 10]),
+            container(container(content).max_width(760))
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding([20, 24]),
             self.surface(),
             ContentPart::Body,
         ))
+        .id(super::settings_search::SCROLL)
         .spacing(0)
         .height(Length::Fill)
         .into()
     }
+}
+
+// Keep the three boolean settings visually and behaviorally consistent. The
+// existing wrapper adds keyboard activation without replacing native togglers.
+fn settings_toggle<'a>(
+    label: &'a str,
+    enabled: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    let activation = on_toggle(!enabled);
+    row![
+        text(label).size(12).width(Length::Fill),
+        focusable(toggler(enabled).size(18).on_toggle(on_toggle), activation),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn settings_separator<'a>() -> Element<'a, Message> {
+    horizontal(1)
+        .style(|_| iced::widget::rule::Style {
+            color: HEADER,
+            radius: 0.0.into(),
+            fill_mode: iced::widget::rule::FillMode::Full,
+            snap: true,
+        })
+        .into()
 }
 
 fn measured<'a>(
@@ -1073,74 +1342,319 @@ fn measured<'a>(
         .into()
 }
 
-pub(super) fn theme() -> iced::Theme {
-    iced::Theme::custom(
-        "Activity".to_owned(),
-        iced::theme::Palette {
-            background: GROUND,
-            text: INK,
-            primary: BLUE,
-            danger: ERROR,
-            ..iced::Theme::Dark.palette()
-        },
-    )
-}
-
-fn tab_style(selected: bool, status: button::Status) -> button::Style {
-    button::Style {
-        background: (selected
-            || matches!(status, button::Status::Hovered | button::Status::Pressed))
-        .then_some(HEADER.into()),
-        text_color: if selected { BLUE } else { INK },
-        border: iced::Border {
-            radius: 3.0.into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-}
-
-fn search_style(theme: &iced::Theme, status: text_input::Status) -> text_input::Style {
-    text_input::Style {
-        placeholder: MUTED,
-        ..text_input::default(theme, status)
-    }
-}
-
-fn selection_row<'a>(
+// Dim only the display label/control, never the restore or watch actions.
+// `check` already uses 0.8 for off labels; avoid multiplying that alpha twice.
+fn display_check<'a>(
     label: String,
-    count: usize,
-    enabled: bool,
+    selected: bool,
+    mixed: bool,
+    watched: bool,
+    participating: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
-    column![
-        container(
-            row![
-                checkbox(enabled)
-                    .label(label)
-                    .on_toggle(on_toggle)
-                    .size(16)
-                    .text_size(12)
-                    .spacing(6)
-                    .width(Length::Fill),
-                text(count.to_string())
-                    .size(11)
-                    .color(MUTED)
-                    .width(COUNT_WIDTH)
-                    .align_x(iced::alignment::Horizontal::Right),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
+    if !participating {
+        return container(
+            text(format!("— {label}"))
+                .size(12)
+                .color(INK.scale_alpha(0.8)),
         )
-        .padding([8, 12]),
-        horizontal(1),
-    ]
-    .into()
+        .padding([4, 6])
+        .width(Length::Fill)
+        .into();
+    }
+    let control: Element<'a, Message> = compact_tooltip(
+        check(label, selected, mixed, on_toggle),
+        display_action(selected, mixed),
+        tooltip::Position::Bottom,
+    )
+    .into();
+    if !watched && (selected || mixed) {
+        let muted =
+            iced::Theme::custom_with_fn("Unwatched display", theme().palette(), |palette| {
+                let mut extended = iced::theme::palette::Extended::generate(palette);
+                extended.background.base.text = extended.background.base.text.scale_alpha(0.8);
+                extended
+            });
+        iced::widget::themer(Some(muted), control).into()
+    } else {
+        control
+    }
+}
+
+fn display_action(shown: bool, mixed: bool) -> &'static str {
+    if shown && !mixed {
+        "Hide activity"
+    } else {
+        "Show activity"
+    }
+}
+
+fn watch_action(watched: bool, mixed: bool) -> &'static str {
+    if watched || mixed {
+        "Stop collecting repository activity"
+    } else {
+        "Start collecting repository activity"
+    }
+}
+
+fn watch_control<'a>(
+    watched: bool,
+    mixed: bool,
+    participating: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    if participating {
+        compact_tooltip(
+            eye(watched, mixed, message),
+            watch_action(watched, mixed),
+            tooltip::Position::Bottom,
+        )
+        .into()
+    } else {
+        compact_tooltip(
+            text("Watch off").size(11).color(INK.scale_alpha(0.8)),
+            "Disabled; enable participation to change watching",
+            tooltip::Position::Bottom,
+        )
+        .into()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actions_menu_labels_scope_and_never_offers_people_or_type_watch_actions() {
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        for (query, scope) in [("", "all"), ("  ", "all"), ("iced-rs/book", "matches")] {
+            app.subscription_query = query.into();
+            for tab in [
+                SubscriptionTab::Repositories,
+                SubscriptionTab::Types,
+                SubscriptionTab::People,
+            ] {
+                app.subscription_tab = tab;
+                let labels: Vec<_> = app
+                    .subscription_action_options()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                assert_eq!(
+                    &labels[..2],
+                    &[format!("Show {scope}"), format!("Hide {scope}")]
+                );
+                if tab == SubscriptionTab::Repositories {
+                    assert_eq!(
+                        &labels[2..],
+                        &[
+                            format!("Unwatch {scope}"),
+                            format!("Enable {scope}"),
+                            format!("Disable {scope}"),
+                            "Show disabled".into(),
+                        ]
+                    );
+                } else {
+                    assert_eq!(labels.len(), 2);
+                }
+            }
+        }
+        app.subscription_tab = SubscriptionTab::Repositories;
+        app.show_disabled = true;
+        assert_eq!(
+            app.subscription_action_options()
+                .last()
+                .unwrap()
+                .to_string(),
+            "Hide disabled"
+        );
+    }
+
+    // Drive the production menu through the actual focus scope and action
+    // wrappers, using CPU layout only (no native window or pointer overlay).
+    fn menu_keys(app: &App, keys: &[(iced::keyboard::key::Named, bool)]) -> Vec<Message> {
+        use iced::advanced::{Layout, Shell, layout, widget::Tree};
+        use iced::keyboard::{
+            Event, Key, Location, Modifiers,
+            key::{NativeCode, Physical},
+        };
+        let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+        let mut element = subscription_control::focus_scope(app.subscription_actions());
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 2000.0)),
+        );
+        let mut messages = Vec::new();
+        for &(named, shift) in keys {
+            let key = Key::Named(named);
+            let modifiers = if shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            };
+            let physical_key = Physical::Unidentified(NativeCode::Unidentified);
+            for event in [
+                Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key,
+                    location: Location::Standard,
+                    modifiers,
+                    text: None,
+                    repeat: false,
+                },
+                Event::KeyReleased {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key,
+                    location: Location::Standard,
+                    modifiers,
+                },
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Keyboard(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(node.size()),
+                );
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn actions_trigger_and_every_choice_are_keyboard_reachable_in_both_directions() {
+        use iced::keyboard::key::Named::{Enter, Space, Tab};
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        let _ = app.update(Message::Subscriptions);
+        let before = app.preferences.github.clone();
+        for activation in [Space, Enter] {
+            let messages = menu_keys(&app, &[(Tab, false), (activation, false)]);
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::ToggleFilterActions]
+            ));
+            let _ = app.update(messages[0].clone());
+            assert!(app.filter_actions_open);
+            assert_eq!(app.preferences.github, before);
+            for tab in [
+                SubscriptionTab::Repositories,
+                SubscriptionTab::Types,
+                SubscriptionTab::People,
+            ] {
+                app.subscription_tab = tab;
+                for (index, choice) in app.subscription_action_options().into_iter().enumerate() {
+                    let mut keys = vec![(Tab, false); index + 2];
+                    // Move off this choice, then Shift-Tab back before activation.
+                    keys.extend([(Tab, false), (Tab, true), (activation, false)]);
+                    let messages = menu_keys(&app, &keys);
+                    assert!(
+                        matches!(messages.as_slice(), [Message::FilterAction(selected)] if *selected == choice)
+                    );
+                }
+            }
+            let messages = menu_keys(&app, &[(Tab, false), (activation, false)]);
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::ToggleFilterActions]
+            ));
+            let _ = app.update(messages[0].clone());
+            assert!(!app.filter_actions_open);
+            assert_eq!(app.preferences.github, before);
+        }
+    }
+
+    #[test]
+    fn conditional_settings_rows_really_introduce_search_matches() {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Id, Operation, Tree},
+        };
+        #[derive(Default)]
+        struct Count(usize);
+        impl Operation for Count {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn container(&mut self, id: Option<&Id>, _: iced::Rectangle) {
+                self.0 += usize::from(id == Some(&Id::new("matching-setting")));
+            }
+        }
+        fn matches(app: &App) -> usize {
+            let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+            let mut element = app.application_settings();
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(500.0, 2000.0)),
+            );
+            let mut count = Count::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut count);
+            count.0
+        }
+        let mut app = App::new(
+            gh_ticker::preferences::Preferences {
+                live_github: false,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let _ = app.update(Message::Settings);
+        let _ = app.update(Message::SettingsQuery("PushEvent".into()));
+        assert_eq!(matches(&app), 0);
+        let _ = app.update(Message::SoundMode(SoundMode::PerEventType));
+        assert!(matches(&app) > 0);
+        let _ = app.update(Message::SettingsQuery("Minimum interval".into()));
+        assert_eq!(matches(&app), 0);
+        let _ = app.update(Message::LiveGithub(true));
+        assert!(matches(&app) > 0);
+    }
+
+    #[test]
+    fn icon_help_names_the_next_display_and_collection_actions() {
+        assert_eq!(display_action(false, false), "Show activity");
+        assert_eq!(display_action(true, false), "Hide activity");
+        assert_eq!(display_action(false, true), "Show activity");
+        assert_eq!(
+            watch_action(false, false),
+            "Start collecting repository activity"
+        );
+        assert_eq!(
+            watch_action(true, false),
+            "Stop collecting repository activity"
+        );
+        assert_eq!(
+            watch_action(false, true),
+            "Stop collecting repository activity"
+        );
+    }
+
+    #[test]
+    fn disabled_siblings_do_not_trap_owner_controls_in_show_or_watch_on() {
+        // One enabled shown/watched child plus a disabled sibling: show toggles
+        // to hide, and the eye toggles off, independent of the full row count.
+        let state = OwnerToggleState::new(1, 1, 1);
+        assert!(state.shown);
+        assert!(!state.mixed);
+        assert!(!state.watch_on);
+        let state = OwnerToggleState::new(0, 1, 0);
+        assert!(!state.shown);
+        assert!(!state.mixed);
+        assert!(state.watch_on);
+        // A hidden unwatched sibling must not trap an otherwise mixed eye on.
+        assert!(!OwnerToggleState::new(1, 2, 1).watch_on);
+        assert!(!OwnerToggleState::new(0, 0, 0).shown);
+    }
 
     #[test]
     fn inactive_tab_is_unframed_text_until_hovered() {
@@ -1157,6 +1671,119 @@ mod tests {
                 .background
                 .is_some()
         );
+    }
+
+    #[test]
+    fn settings_search_never_removes_controls_in_either_sound_mode() {
+        use iced::advanced::widget::Tree;
+        fn shape(tree: &Tree) -> Vec<usize> {
+            let mut result = vec![tree.children.len()];
+            for child in &tree.children {
+                result.extend(shape(child));
+            }
+            result
+        }
+        let mut app = App::new(
+            gh_ticker::preferences::Preferences {
+                live_github: false,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        // Exercise per-type sound rows from the mock feed as well as polling.
+        app.preferences.live_github = true;
+        app.page = Page::Settings;
+        for mode in [SoundMode::AllEvents, SoundMode::PerEventType] {
+            app.preferences.sounds.mode = mode;
+            let before = app.preferences.clone();
+            app.settings_query.clear();
+            let baseline = shape(&Tree::new(app.application_settings()));
+            for query in ["sound", "interval", "debug", "no-such-setting", ""] {
+                app.settings_query = query.to_owned();
+                assert_eq!(shape(&Tree::new(app.application_settings())), baseline);
+                assert_eq!(app.preferences, before);
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_notice_is_in_measured_activity_header_only_and_grows_when_wrapped() {
+        use iced::advanced::{layout, widget::Tree};
+        fn header_height(app: &App, width: f32) -> f32 {
+            // CPU text/layout only: no window, event loop, GPU or native UI.
+            let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+            let mut element = app.context_header();
+            let mut tree = Tree::new(&element);
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0)),
+                )
+                .size()
+                .height
+        }
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        let base = header_height(&app, 400.0);
+        app.discovery_notices.observe(&[], &app.preferences.github);
+        app.data.repositories.push(Repository {
+            id: 1,
+            full_name: format!("long-owner/{}", "long-repository-name-".repeat(8)),
+        });
+        app.discovery_notices
+            .observe(&app.data.repositories, &app.preferences.github);
+        let expanded = header_height(&app, 400.0);
+        assert!(expanded > base);
+        assert!(header_height(&app, 200.0) > expanded);
+        // Measured toolbar geometry is the existing fit input, not a footer budget.
+        let _ = app.update(Message::Measured(
+            Surface::Stream,
+            ContentPart::Toolbar,
+            iced::Size::new(400.0, expanded),
+        ));
+        for page in [Page::Subscriptions, Page::Settings] {
+            app.page = page;
+            let with_pending = header_height(&app, 400.0);
+            app.discovery_notices.dismiss(1);
+            assert_eq!(header_height(&app, 400.0), with_pending);
+            // Queue again for the other page with a genuinely new stable ID.
+            app.data.repositories[0].id += 1;
+            app.discovery_notices
+                .observe(&app.data.repositories, &app.preferences.github);
+        }
+        app.page = Page::Activity;
+        let id = app.data.repositories[0].id;
+        let _ = app.update(Message::DismissDiscovery(id));
+        assert_eq!(header_height(&app, 400.0), base);
+    }
+
+    #[test]
+    fn exactly_one_context_search_in_every_main_header() {
+        use iced::advanced::widget::Tree;
+        let input: Element<'_, Message> = text_input("", "").into();
+        let tag = Tree::new(&input).tag;
+        fn count(tree: &Tree, tag: iced::advanced::widget::tree::Tag) -> usize {
+            usize::from(tree.tag == tag)
+                + tree
+                    .children
+                    .iter()
+                    .map(|child| count(child, tag))
+                    .sum::<usize>()
+        }
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        for page in [Page::Activity, Page::Subscriptions, Page::Settings] {
+            app.page = page;
+            for tab in [
+                SubscriptionTab::Repositories,
+                SubscriptionTab::Types,
+                SubscriptionTab::People,
+            ] {
+                app.subscription_tab = tab;
+                assert_eq!(count(&Tree::new(app.context_header()), tag), 1);
+            }
+        }
     }
 
     #[test]

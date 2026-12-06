@@ -323,6 +323,31 @@ fn github_pages_ignore_invalid_and_nonlive_receipts_without_losing_raw_data() {
 }
 
 #[test]
+fn supplementary_events_stay_raw_only_before_and_after_lazy_index_creation() {
+    let path = TestPath::new();
+    let mut archive = EventArchive::open(&path.0).unwrap();
+    let event = github_event("supplementary", "2026-01-01T00:00:00Z");
+    archive
+        .append_supplementary_events("github", std::slice::from_ref(&event))
+        .unwrap();
+    assert!(archive.github_page(None, 10).unwrap().events.is_empty());
+    archive
+        .append_supplementary_events("github", std::slice::from_ref(&event))
+        .unwrap();
+    assert!(archive.github_page(None, 10).unwrap().events.is_empty());
+    assert_eq!(
+        archive.recent("github", "supplementary-live", 10).unwrap(),
+        vec![event.clone(), event]
+    );
+    assert!(
+        archive
+            .unseen_github_ids(&["supplementary".into()])
+            .unwrap()
+            .contains("supplementary")
+    );
+}
+
+#[test]
 fn github_keyset_survives_new_receipts_and_preserves_first_sort_key() {
     let path = TestPath::new();
     let mut archive = EventArchive::open(&path.0).unwrap();

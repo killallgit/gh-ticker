@@ -26,11 +26,9 @@ fn loads_captured_events_and_labeled_supplemental_examples() {
             .count(),
         5
     );
-    assert!(
-        data.events
-            .windows(2)
-            .all(|pair| pair[0].event.created_at() >= pair[1].event.created_at())
-    );
+    assert!(data.events.windows(2).all(|pair| {
+        !gh_ticker::event_time::compare(pair[0].event.sort_at(), pair[1].event.sort_at()).is_lt()
+    }));
 }
 
 #[test]

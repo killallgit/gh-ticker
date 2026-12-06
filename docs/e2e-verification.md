@@ -1,36 +1,127 @@
 # Native windows and event-delivery verification
 
-## Repeat the end-to-end check (macOS)
+## Current direct-resource verification: passed
+
+Fresh development gates passed: **509 all-target Rust tests, 95 Python tests, formatting, warnings-denied Clippy, release build and macOS bundle packaging**. The full **ten-run guarded native fixture suite** and the isolated release-bundle **LaunchServices `--mock` smoke** passed. The final census found **zero owned ticker/test processes**. Independent review and landing are separate gates; passing these tests alone does not establish review approval.
+
+Current native evidence:
+
+- Normal/restart runs dispatched 42 and 35 requests respectively; minimum dispatch gaps were **1.06s** and **1.11s**. Native branch changes, conditional **304**, repository-local **451** and explicit Refresh passed.
+- Across restart, **four raw Events receipts / two unique Event IDs / one durable branch observation / one intercepted sound** were retained. Startup, restart, additional Refresh baselines, Events supplementation and archive restoration remained quiet.
+- Known/unknown budget cases made exactly one request each and passed expanded/collapsed geometry. The resource burst revealed **1 → 2 → 3 → 4 → 6** observations progressively, retained all six changes and played no audio.
+- Inline navigation, separate saved ticker/configuration sizes, default/minimum Settings, and minimum-size Actions captures passed. Native Debug independence and production fixture bundle identity remained asserted.
+- The real release bundle launched through LaunchServices with an isolated HOME and mock data; no application `gh` or audio calls occurred. Only owned processes were cleaned up. Physical OS keyboard/hover checks and literal Finder/live-profile interaction remain outside this proof.
+
+Logs: `/tmp/gh-ticker-finish-rust-tests-clean.log`, `/tmp/gh-ticker-finish-python-tests.log`, `/tmp/gh-ticker-finish-e2e.log`, `/tmp/gh-ticker-finish-native-bundle.log` and `/tmp/gh-ticker-finish-process-census-final.log`. Individual native logs are `/tmp/gh-ticker-e2e-run{1..10}.log`; public captures are under `/tmp/gh-ticker-visual/`. These local paths are diagnostic artifacts, not checked-in or immutable evidence.
+
+The validator captures `resource_committed_snapshots` ROWID boundaries before launch and after exit and checks only that run's `(start, end]` commits. Each expected repository/family stream must first establish an explicit quiet baseline. Additional Refresh baselines are allowed, but every `baseline=1` commit must have an empty observation list. `baseline=NULL` is unknown legacy metadata, not proof of quietness; `snapshot_json` is an opaque replay fingerprint, not JSON baseline metadata. The prior failed full-suite attempt used an incorrect aggregate baseline count; offline actual-app/SQLite reproduction proved that legitimate silent Refresh baselines broke it and could also mask a missing restart. Per-run negative regressions now cover that gap. A subsequent clean rebuild removed obsolete compiled diagnostic instrumentation; no such test remains in the source or current passing test binary.
+
+In the prior resource-only run, after explicit approval for **one guarded burst test**, the resource scenario passed: **1 → 2 → 3 → 4 → 6** visible observations, all six changes durable, quiet initial baselines and raw-only old Events, no audio, final native size **420×459** matching its fitted target. The completed capture was inspected. The test exited and the following process census found **zero ticker/test instances**. Evidence: `/tmp/gh-ticker-resource-burst.log`, `/tmp/gh-ticker-e2e-run6.log` and `/tmp/gh-ticker-visual/burst-complete.ppm`.
+
+The earlier post-exit failure came from decoding compact snapshot fingerprints as JSON; the verifier now checks explicit durable baseline metadata and passed this approved native rerun. It was not evidence of an app crash or a proved source of the multiple instances reported by the user. The complete resource restart/native suite was unverified at that point; approval for that single run did not authorize further GUI launches.
+
+At the user's request all ticker/test instances were stopped or confirmed absent. That pause is historical; the separately authorized full verification completed as described above. It grants no standing permission for unrelated GUI launches. The native harnesses now share a per-user session lock and refuse pre-existing ticker instances without signalling them. Owned process groups are cleaned on every exit path, including surviving descendants; LaunchServices cleanup reconciles late registration by exact new-PID/bundle identity. Unconfirmed cleanup preserves temporary workspaces and fails rather than claiming success. Mocked and harmless non-GUI subprocess regressions pass; independent cleanup re-review found no remaining scoped findings. Both that historical census and the current verification's final census found zero ticker/test apps.
+
+The complete ten-run proof below predates direct-resource collection and must not be represented as verification of the new collector. Reused log/capture paths below may now contain the newer run rather than their historical contents.
+
+## Historical pre-resource worktree: approved native proof
+
+The pre-resource **ten-run macOS fixture suite passed**. These results supersede the older separate-Controls-window evidence below:
+
+- Restart/HTTP: conditional **304** preserved events; **451** remained repository-local until explicit Refresh; observed dispatch gaps were **at least 1.05s**. Across restart, **four raw receipts / two unique IDs / one intercepted sound** were preserved, with silent archive restoration.
+- Budget: **320px-wide** expanded and **44px-high** collapsed known/unknown-wait fixtures passed without requests bypassing the budget.
+- Arrival/fit: a **six-event, two-repository** burst revealed gradually and settled at its measured fitted height; archive storage remained immediate.
+- Navigation: Activity, Filters and Settings use the **same primary window ID**, with separate saved ticker/configuration dimensions. Configuration default **840×640** and minimum **640×400**, collapse/expand and activity restoration passed. Settings search match/no-match/clear kept all controls visible; switching All events → Per event type → All events with a `PushEvent` query correctly added/removed matches and no-match feedback. The open Actions menu was also inspected at **640×400**: all six choices and the footer remain visible.
+- Debug: direct native checks require visible, distinct owning **NSWindows**, no grouped native tabs and automatic window tabbing disabled. A requested **760×460** Debug size is not used as proof of independence.
+- Chrome: the expanded **28px** drag/minimize bar is flush/full-width with no outer/internal margin; minus has a **28×28px** hit target. Content below keeps 8px side/bottom breathing room; Debug keeps its inset. Collapsed total stays **44px**. Group buttons, pager/page labels, footer counts/ordinary source label and Fit are absent; leftmost Error, waiting feedback, cog and grip remain.
+
+The development gallery's native top and bottom captures were inspected at `/tmp/gh-ticker-gallery.ppm` and `/tmp/gh-ticker-gallery.bottom.ppm`. It reuses production check/eye controls, selection rows, search, table headers, inline notices and standard buttons in a memory-only host. `--gallery` dispatches before profiles/archive/services/tray; release rejects it with exit 2. The release-flag check used an empty temporary HOME and confirmed that rejection created no user-data files. Final gates passed: **405 all-target Rust tests, 48 Python tests, formatting, warnings-denied Clippy and release build**. Independent review findings were fixed and re-reviewed.
+
+### Fixture identity and geometry
+
+On macOS the harness now builds a **private ephemeral `.app`** using production bundle ID **`dev.killallgit.gh-ticker`**, preserving the fake `gh`, intercepted audio and fixture environment. The app directly verified that identity; strict geometry and the complete suite passed without global configuration changes. This identity matches the workstation's existing Amethyst floating rule.
+
+An earlier **unbundled** run 8 measured **1600×1040** instead of **840×640**. The bundled rerun establishes the new fixture identity and passing geometry, **not conclusive external root-cause proof**. A separate **real-release LaunchServices `--mock` smoke passed** after `task bundle:macos`: exact bundle URL/new-PID ownership, a disposable HOME containing archived mock receipts, zero `gh`/audio calls and cleanup of only the owned process. Reproduce with `python3 scripts/native_bundle_check.py --allow-gui` after reading its guard and obtaining GUI approval. This does not exercise a literal Finder double-click/live profile or prove all Amethyst/OS integration.
+
+### Remaining limits and backlog
+
+`gh-ticker-7rs.16` retains only the blocked physical OS-key/tooltip-hover checks. `CGPreflightPostEventAccess` is false; no permission prompts or event posting were attempted. App-message/native-rendering checks and unit focus/activation tests do **not** establish actual OS keyboard gestures or tooltip-hover behavior. Native file pickers, Windows UI/playback and literal Finder/live-profile interaction remain unverified. History redesign `.8` and screen-reader semantics `.17` are explicit backlog, not claims of this completion.
+
+Implementation beads `.4–.7`, `.9–.14` are complete; `.16` retains only the explicitly unverified native integration follow-up. No commits, pushes, real API calls, credential access, saved-user-state edits or audible playback were performed.
+
+## Repeat the current end-to-end check (macOS)
 
 ```sh
-python3 scripts/e2e_check.py --allow-gui --allow-audio
+python3 scripts/e2e_check.py --allow-gui
 ```
 
-This opens native windows, captures their content, and plays one quiet generated 0.1-second WAV. Omit `--allow-audio` to intercept playback instead. The explicit GUI guard remains. **Do not run now: the user has deferred UI testing. Obtain fresh approval before repeating it.** Earlier GUI approval does not override that instruction.
+This opens native fixture windows and captures their content; playback is intercepted by default. Add `--allow-audio` only with audio approval to play the quiet generated 0.1-second WAV. The explicit GUI guard remains. The user explicitly approved native testing for the Settings cleanup and this verification pass. Do not treat this as standing approval for unrelated disruptive GUI work.
 
 The harness uses temporary, public fixtures and a fake `gh` executable: no network, real preferences, user archive, or credentials. It runs the real Iced app state, native windows, CLI transport, scheduler, SQLite and sound helper. Temporary fixture files/database are removed; diagnostic logs and public captures remain under `/tmp/gh-ticker-*`.
 
-## Current budget-feedback validation (gh-ticker-7rs.2)
+## Historical evidence — before inline configuration and flush chrome
 
-Non-UI regression coverage verifies cached-budget retention/expiry, known/unknown waiting text, countdown rounding, no countdown-driven requests, repository/server gates, and preserved waits across refresh/pause/source changes. The optional harness now includes minimum-width (320px) expanded/collapsed known/unknown-budget fixtures and checks that waiting does not dispatch beyond the account request. These new native scenarios are **not visually verified**.
+The sections below preserve earlier results and test totals, **not current UI descriptions or final gate counts**. Their separate Controls window, Fit/pager/grouping UI and all-surfaces header inset are superseded. Older `/tmp` logs/captures may have been overwritten by later runs.
 
-One attempted full native run aborted in run 1 (exit -6; `/tmp/gh-ticker-e2e-run1.log`); it did not reach the new budget scenarios. The user then instructed no UI testing, so no further native runs were made. Do not treat the earlier proof below as validation of this change.
+### Historical outer inset and paced arrival verification (gh-ticker-7rs.19)
 
-Tooltip typography (11px text / 8px padding), collapsed latest-event labels/native titles, and unsigned macOS bundle packaging were added afterward. The collapsed label has non-UI filter/empty/paused regressions; packaging has stdlib Python tests for metadata/layout, safe reruns, argument forwarding and PATH. The app bundle ID is `dev.killallgit.gh-ticker`. None of those additions has native/UI or Amethyst integration verification; that remains deferred pending fresh approval.
+All surfaces now have an **8px outer inset**, including the header/footer, configuration views and Debug. The drag bar also has internal padding. The collapsed window is **44px** tall (28px content plus top/bottom inset), and auto-fit includes the inset exactly once. Repository/time metadata sits below full-width titles; occurrence time includes seconds and a day label where needed.
 
-## Earlier observed proof
+Run the isolated six-event, two-repository native scenario:
+
+```sh
+python3 scripts/e2e_check.py --allow-gui --burst-only
+```
+
+Observed presentation counts across captures: **1, 2, 3, 4, 6**. Rows arrived one at a time on a one-second schedule with a 900ms reveal; source times interleave repository names in the final newest-event-first timeline. Actual native heights grew **257 → 300 → 352 → 405 → 509px**, and the final 509px window matched its measured target. All six raw receipts were durable; no audio was played. `/tmp/gh-ticker-e2e-run6.log` and `/tmp/gh-ticker-visual/burst-{early,middle,progress,later,complete}.ppm` retain the public evidence. PNG previews were also generated for early/middle/complete.
+
+The burst validator requires successive single-row progression, growth before the queue drains, and settled geometry matching the target; pure Python regressions reject instant-batch and fit-starvation false positives. Unit coverage includes six-plus arrivals, overlapping repository batches, search/drill independence, background reload preservation, stale/history exclusion, minimum cadence, fit growth/shrink and a non-resetting measurement deadline.
+
+Default/minimum Settings margin captures passed. The complete five-run restart/304/451/budget suite passed again, including the 320px expanded and 44px collapsed views. One preceding attempt reproduced the existing Controls geometry assertion (1600×1008 instead of 840×640 after Debug closed); the next full run passed unchanged. Its cause remains unproven and tracked in `.16`; do not claim this intermittent native/compositor behavior was fixed.
+
+Latest gates: **305 all-target Rust tests, 12 Python tests, formatting, warnings-denied Clippy, release build**, plus independent application review. No archive schema/order migration, saved-user-state edits, live API calls or audible playback.
+
+### Historical Settings and subscription verification
+
+Settings now groups Activity & GitHub, Sounds, Overlay, and Diagnostics & storage, with consistent toggles, aligned actions, restrained separators and a 760px content limit. The existing Controls-window navigation and all setting behaviors remain unchanged.
+
+Native fixture captures were inspected at **840×640** and the minimum **640×400**, including per-event-type sounds and the scrolled bottom. Both size runs exited successfully. New opt-in, offline capture scenarios (no saved user preferences or credentials):
+
+```sh
+GH_TICKER_UI_SETTINGS_CHECK=default cargo run --locked --offline --example visual_check -- --allow-gui
+GH_TICKER_UI_SETTINGS_CHECK=minimum cargo run --locked --offline --example visual_check -- --allow-gui
+GH_TICKER_UI_SUBSCRIPTIONS_CHECK=1 cargo run --locked --offline --example visual_check -- --allow-gui
+```
+
+The subscription scenario rendered shown/unwatched, hidden/watched, disabled/removed, Show disabled, re-enabled, and owner watch-off/on states. These drive real application messages and native rendering, not OS pointer/keyboard gestures. Captures remain under `/tmp/gh-ticker-visual/`; representative files are `settings-default.png`, `settings-minimum.png`, `settings-bottom.png`, `watch-off-shown.png`, `watch-on-hidden.png` and `show-disabled.png`. Logs are `/tmp/gh-ticker-settings-{default,minimum}.log` and `/tmp/gh-ticker-subscriptions-native.log`.
+
+Independent Settings code review found no actionable issues. Non-UI gates passed: **287 all-target Rust tests, 8 Python tests, formatting, Clippy with warnings denied, and release build**.
+
+### Remaining native limits
+
+Native keyboard-event posting permission is unavailable (`CGPreflightPostEventAccess` returned false). No OS permission prompt was requested. Keyboard activation/focus/reveal retain unit coverage, but actual native key gestures are not claimed verified. Tooltip hover, OS file pickers, bundled Finder launch and Amethyst floating behavior remain unverified; `gh-ticker-7rs.16` retains that follow-up. Screen-reader semantics remain explicitly backlogged in `gh-ticker-7rs.17`.
+
+### Historical budget-feedback validation (gh-ticker-7rs.2)
+
+Non-UI regression coverage verifies cached-budget retention/expiry, known/unknown waiting text, countdown rounding, no countdown-driven requests, repository/server gates, and preserved waits across refresh/pause/source changes. The optional harness now includes minimum-width (320px) expanded/collapsed known/unknown-budget fixtures and checks that waiting does not dispatch beyond the account request. These native scenarios now pass and their minimum-width expanded/collapsed captures were visually inspected.
+
+The earlier native abort was an assertion mismatch: Controls measured 1600×1008 after closing Debug rather than the expected 840×640. The log establishes an unexpected external/native resize, not its cause. After fresh approval, the complete five-run suite passed without reproducing it; Controls remained 840×640 after Debug closed. `/tmp/gh-ticker-e2e-run{1,2,3,4,5}.log` now contain the successful rerun, replacing the older log.
+
+Tooltip typography (11px text / 8px padding), collapsed latest-event labels/native titles, and unsigned macOS bundle packaging were added afterward. The collapsed label has non-UI filter/empty/paused regressions; packaging has stdlib Python tests for metadata/layout, safe reruns, argument forwarding and PATH. The app bundle ID is `dev.killallgit.gh-ticker`. Collapsed latest-event labels and known/unknown waiting feedback were inspected in the approved native pass. Hover-specific tooltip and bundled launch/Amethyst behavior remain unverified.
+
+### Historical observed end-to-end proof
 
 - Controls opens at 840×640; Filters/Settings reuse it. Closing it leaves the ticker running, including its collapsed state.
 - Debug stays a separate 760×460 native window; closing it leaves Controls at 840×640. macOS automatic native tab grouping is disabled for this process.
 - Checkbox + name + event count replaces redundant On/Off table text. Expanded hierarchy, searches, selection rules, both sound modes, empty state, and window-close paths are captured.
-- Two launches each issued eight fixture requests. Each included one fresh event response and one conditional **304**. Dispatch gaps exceeded **1.04 seconds**.
+- Two launches each issued eight fixture requests. Each included one fresh event response and one conditional **304**. Dispatch gaps exceeded **1.04 seconds** in the earlier pass and **1.05 seconds** in the latest approved rerun. The latest known/unknown budget runs each dispatched exactly one account request and captured expanded, later-countdown and collapsed states.
 - A **451** repository was requested once initially and once after the explicit debounced refresh—not repeatedly between those actions. This tests suspension, not the cause of a real GitHub legal restriction.
-- Two new events sharing a sound invoked playback once. A restart restored the same events silently. Four raw receipts remained archived as two unique events.
-- A short final launch asserted the two-event ticker fits below 400px; its observed natural height was **299px**, rather than retaining the initial viewport height.
+- Two new events sharing a sound invoked playback once. In the latest approved run, playback was intercepted rather than made audible. A restart restored the same events silently. Four raw receipts remained archived as two unique events.
+- A short final launch asserted the two-event ticker fits below 400px rather than retaining the initial viewport height (299px in the earlier pass; the latest run also passed the bound).
 - The synchronized PR fixture renders “pushed commits to PR” with the push icon. Original GitHub kind/action stay intact.
 
 A separate bounded `cargo run --locked --offline --example github_check -- --live` also verified real existing-auth account access, repository discovery, public events, and an available ETag without saving account payloads.
 
-## Limits
+### Historical verification limits
 
 The GUI harness drives application messages and native lifecycle/rendering; it does not automate OS file-picker interaction or every pointer gesture. The native file-picker path was code-reviewed, not automated; sound selection, validation and resolution have focused tests. Windows/Linux UI/audio behavior was not exercised on this macOS host.

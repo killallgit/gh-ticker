@@ -1,6 +1,7 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Actor, EventOrigin, Feed, FeedEvent, Filters, Repository,
     client::{Error, Response},
+    resources::{self, ResourceKind, ResourceRecord, ResourceScope, ResourceSnapshot},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +68,30 @@ pub struct Request {
     pub endpoint: String,
     pub etag: Option<String>,
     sequence: u64,
+    session: String,
     kind: RequestKind,
 }
 impl Request {
+    pub fn request_key(&self) -> String {
+        format!("{}:{}", self.session, self.sequence)
+    }
+    pub fn resource_context(&self) -> Option<(ResourceScope, ResourceKind)> {
+        match &self.kind {
+            RequestKind::Resource { scope, kind, .. } => Some((scope.clone(), *kind)),
+            _ => None,
+        }
+    }
+    pub fn is_collection(&self) -> bool {
+        self.repository_id().is_some()
+    }
+    pub fn repository_id(&self) -> Option<u64> {
+        match &self.kind {
+            RequestKind::Events { id, .. } => Some(*id),
+            RequestKind::Resource { scope, .. } => Some(scope.repository_id),
+            _ => None,
+        }
+    }
+
     pub fn is_event_feed(&self) -> bool {
         matches!(self.kind, RequestKind::Events { .. })
     }
@@ -78,7 +101,15 @@ impl Request {
 enum RequestKind {
     Account,
     Repositories(usize),
-    Events { id: u64, page: u8 },
+    Events {
+        id: u64,
+        page: u8,
+    },
+    Resource {
+        scope: ResourceScope,
+        kind: ResourceKind,
+        page: u32,
+    },
 }
 impl RequestKind {
     fn error_key(&self) -> Option<u64> {
@@ -149,14 +180,90 @@ enum Discovery {
     Stopped,
 }
 
+/// Only ResourceSnapshot requires a durable storage commit before acknowledgement.
+#[derive(Debug, Clone)]
+pub enum Completion {
+    Ignored,
+    AppliedQuietly,
+    ResourceSnapshot(ResourceSnapshot),
+}
+
+#[derive(Debug, Clone)]
+struct ResourcePage {
+    endpoint: String,
+    etag: Option<String>,
+    records: Vec<ResourceRecord>,
+    has_next: bool,
+}
+
+#[derive(Debug)]
+struct ResourceJob {
+    scope: ResourceScope,
+    kind: ResourceKind,
+    page: u32,
+    cache: Vec<ResourcePage>,
+    staged: Vec<ResourcePage>,
+    warm: bool,
+    watched: bool,
+    blocked: bool,
+    due: Instant,
+    last_finished: Option<Instant>,
+    server_interval: Duration,
+}
+impl ResourceJob {
+    fn rebase(&mut self) {
+        self.warm = false;
+        self.page = 1;
+        self.staged.clear();
+    }
+    fn due_at(&self, interval: PollInterval) -> Instant {
+        if self.page > 1 {
+            self.due
+        } else {
+            self.last_finished.map_or(self.due, |last| {
+                self.due
+                    .max(after(last, interval.duration().max(self.server_interval)))
+            })
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DurableSnapshot {
+    snapshot: ResourceSnapshot,
+    pages: Vec<ResourcePage>,
+}
+
+fn session_key() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// One request at a time; all scheduling is testable without invoking gh or a window.
 #[derive(Debug)]
 pub struct LiveState {
     pub account: Option<Actor>,
+    resource_plan: bool,
+    session: String,
+    resource_jobs: Vec<ResourceJob>,
+    durable: Option<DurableSnapshot>,
+    resource_errors: BTreeMap<(u64, usize), String>,
+    outstanding: BTreeSet<u64>,
+    events_disabled: BTreeSet<u64>,
+    supplement_due: Instant,
     discovery: Discovery,
     catalog: BTreeMap<u64, Repository>,
     polls: BTreeMap<u64, Poll>,
     pending: Option<Request>,
+    discard_sequence: Option<u64>,
     sequence: u64,
     permitted_at: Instant,
     waiting: Option<WaitTiming>,
@@ -170,10 +277,19 @@ impl LiveState {
     pub fn new(now: Clock) -> Self {
         Self {
             account: None,
+            resource_plan: false,
+            session: session_key(),
+            resource_jobs: Vec::new(),
+            durable: None,
+            resource_errors: BTreeMap::new(),
+            outstanding: BTreeSet::new(),
+            events_disabled: BTreeSet::new(),
+            supplement_due: after(now.monotonic, Duration::from_secs(900)),
             discovery: Discovery::Account,
             catalog: BTreeMap::new(),
             polls: BTreeMap::new(),
             pending: None,
+            discard_sequence: None,
             sequence: 0,
             permitted_at: now.monotonic,
             waiting: None,
@@ -184,9 +300,85 @@ impl LiveState {
         }
     }
 
+    /// Production plan; legacy `new` intentionally remains Events-only.
+    pub fn for_app(now: Clock) -> Self {
+        Self {
+            resource_plan: true,
+            ..Self::new(now)
+        }
+    }
+
+    /// Mark a coverage gap (for example source resume), without restoring a persisted ETag.
+    pub fn rebase_all_resource_streams(&mut self) {
+        self.durable = None;
+        if let Some(request) = &self.pending
+            && request.resource_context().is_some()
+        {
+            self.discard_sequence = Some(request.sequence);
+        }
+        for job in &mut self.resource_jobs {
+            job.rebase();
+        }
+    }
+
+    pub fn ack_resource(&mut self, token: &str, now: Clock) -> bool {
+        let Some(pending) = &self.durable else {
+            return false;
+        };
+        if pending.snapshot.token != token {
+            return false;
+        }
+        let Some(job) = self.resource_jobs.iter_mut().find(|job| {
+            job.scope == pending.snapshot.scope && job.kind == pending.snapshot.kind && job.watched
+        }) else {
+            return false;
+        };
+        let pending = self.durable.take().expect("checked durable snapshot");
+        job.cache = pending.pages;
+        job.warm = true;
+        job.page = 1;
+        job.staged.clear();
+        job.last_finished = Some(now.monotonic);
+        job.due = now.monotonic;
+        true
+    }
+
+    /// Stop applying unwatched event replies, but keep draining them for transport accounting.
+    pub fn reconcile_collection(&mut self, filters: &Filters) {
+        for (&id, poll) in &mut self.polls {
+            if !filters.repository_watched(id, &poll.name.0) {
+                if let Some(request) = &self.pending
+                    && request.repository_id() == Some(id)
+                {
+                    // Latch by request identity: re-watching cannot resurrect this reply.
+                    self.discard_sequence = Some(request.sequence);
+                }
+                poll.page = 1;
+                poll.pending_etag = None;
+            }
+        }
+        for job in &mut self.resource_jobs {
+            let watched =
+                filters.repository_watched(job.scope.repository_id, &job.scope.repository_name);
+            if !watched {
+                job.rebase();
+                if self
+                    .durable
+                    .as_ref()
+                    .is_some_and(|p| p.snapshot.scope == job.scope)
+                {
+                    self.durable = None;
+                }
+            }
+            job.watched = watched;
+        }
+    }
+
     /// Cancel collection without clearing repository suspensions or conditional caches.
     pub fn pause(&mut self) {
+        self.rebase_all_resource_streams();
         self.pending = None;
+        self.discard_sequence = None;
         for poll in self.polls.values_mut() {
             poll.page = 1;
             poll.pending_etag = None;
@@ -195,7 +387,21 @@ impl LiveState {
 
     /// Explicit refresh permits retrying blocked repositories, but never bypasses global deadlines.
     pub fn refresh(&mut self) {
+        self.durable = None;
+        self.resource_errors.clear();
+        for id in std::mem::take(&mut self.events_disabled) {
+            self.errors.remove(&Some(id));
+        }
+        for job in &mut self.resource_jobs {
+            if job.blocked {
+                job.rebase();
+            }
+            job.blocked = false;
+            job.page = 1;
+            job.staged.clear();
+        }
         self.pending = None;
+        self.discard_sequence = None;
         self.discovery = Discovery::Account;
         self.catalog.clear();
         for (id, poll) in &mut self.polls {
@@ -207,6 +413,10 @@ impl LiveState {
 
     pub fn clear_cache_and_refresh(&mut self) {
         self.refresh();
+        self.rebase_all_resource_streams();
+        for job in &mut self.resource_jobs {
+            job.cache.clear();
+        }
         for poll in self.polls.values_mut() {
             poll.etag = None;
             poll.pending_etag = None;
@@ -215,13 +425,20 @@ impl LiveState {
     }
 
     pub fn problem(&self) -> Option<String> {
-        self.errors.values().next().map(|message| {
-            if self.errors.len() == 1 {
-                message.clone()
-            } else {
-                format!("{} source errors. {message}", self.errors.len())
-            }
-        })
+        self.errors
+            .values()
+            .chain(self.resource_errors.values())
+            .next()
+            .map(|message| {
+                if self.errors.len() + self.resource_errors.len() == 1 {
+                    message.clone()
+                } else {
+                    format!(
+                        "{} source errors. {message}",
+                        self.errors.len() + self.resource_errors.len()
+                    )
+                }
+            })
     }
 
     /// Repository ID, safe repository name, and suspension reason; no response payloads.
@@ -280,7 +497,7 @@ impl LiveState {
         interval: PollInterval,
         now: Clock,
     ) -> Option<String> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.durable.is_some() {
             return None;
         }
         let timing = self.waiting?;
@@ -291,9 +508,29 @@ impl LiveState {
                 self.polls
                     .iter()
                     .filter(|(id, poll)| {
-                        poll.blocked.is_none() && filters.repository_allowed(**id, &poll.name.0)
+                        poll.blocked.is_none() && filters.repository_watched(**id, &poll.name.0)
                     })
-                    .map(|(_, poll)| poll.due_at(interval))
+                    .filter(|(id, _)| !self.events_disabled.contains(id))
+                    .map(|(_, poll)| {
+                        poll.due_at(if self.resource_plan {
+                            PollInterval(u64::from(interval).max(900))
+                        } else {
+                            interval
+                        })
+                    })
+                    .chain(
+                        self.resource_jobs
+                            .iter()
+                            .filter(|job| {
+                                job.watched
+                                    && !job.blocked
+                                    && self
+                                        .polls
+                                        .get(&job.scope.repository_id)
+                                        .is_some_and(|p| p.blocked.is_none())
+                            })
+                            .map(|job| job.due_at(interval)),
+                    )
                     .min()?,
             ),
         };
@@ -334,8 +571,14 @@ impl LiveState {
         interval: PollInterval,
         now: Clock,
     ) -> Option<Request> {
-        if self.pending.is_some() || now.monotonic < self.permitted_at {
+        self.reconcile_collection(filters);
+        if self.pending.is_some() || self.durable.is_some() || now.monotonic < self.permitted_at {
             return None;
+        }
+        for job in &mut self.resource_jobs {
+            if now.monotonic > after(job.due_at(interval), Duration::from_secs(900)) {
+                job.warm = false;
+            }
         }
         let (kind, endpoint, etag) = match self.discovery {
             Discovery::Account => (RequestKind::Account, "/user".to_owned(), None),
@@ -348,30 +591,73 @@ impl LiveState {
             ),
             Discovery::Stopped => return None,
             Discovery::Complete => {
-                let (&id, poll) = self
+                let resource = self
+                    .resource_jobs
+                    .iter()
+                    .filter(|job| {
+                        job.watched
+                            && !job.blocked
+                            && self
+                                .polls
+                                .get(&job.scope.repository_id)
+                                .is_some_and(|p| p.blocked.is_none())
+                            && job.due_at(interval) <= now.monotonic
+                    })
+                    .min_by_key(|job| (job.page == 1, job.due));
+                let event_interval = if self.resource_plan {
+                    PollInterval(u64::from(interval).max(900))
+                } else {
+                    interval
+                };
+                let event = self
                     .polls
                     .iter()
                     .filter(|(id, poll)| {
                         poll.blocked.is_none()
-                            && filters.repository_allowed(**id, &poll.name.0)
-                            && poll.due_at(interval) <= now.monotonic
+                            && !self.events_disabled.contains(id)
+                            && filters.repository_watched(**id, &poll.name.0)
+                            && poll.due_at(event_interval) <= now.monotonic
                     })
-                    .min_by_key(|(id, poll)| (poll.due, **id))?;
-                (
-                    RequestKind::Events {
-                        id,
-                        page: poll.page,
-                    },
-                    format!(
-                        "/repos/{}/events?per_page=100&page={}",
-                        poll.name.0, poll.page
-                    ),
-                    if poll.page == 1 {
-                        poll.etag.clone()
-                    } else {
-                        None
-                    },
-                )
+                    .min_by_key(|(id, poll)| (poll.due, **id));
+                if let Some(job) = resource
+                    && (now.monotonic < self.supplement_due || event.is_none())
+                {
+                    let endpoint = job.kind.endpoint(&job.scope, job.page).ok()?;
+                    let etag = job
+                        .cache
+                        .iter()
+                        .find(|p| p.endpoint == endpoint)
+                        .and_then(|p| p.etag.clone());
+                    (
+                        RequestKind::Resource {
+                            scope: job.scope.clone(),
+                            kind: job.kind,
+                            page: job.page,
+                        },
+                        endpoint,
+                        etag,
+                    )
+                } else {
+                    let (&id, poll) = event?;
+                    if self.resource_plan {
+                        self.supplement_due = after(now.monotonic, Duration::from_secs(900));
+                    }
+                    (
+                        RequestKind::Events {
+                            id,
+                            page: poll.page,
+                        },
+                        format!(
+                            "/repos/{}/events?per_page=100&page={}",
+                            poll.name.0, poll.page
+                        ),
+                        if poll.page == 1 {
+                            poll.etag.clone()
+                        } else {
+                            None
+                        },
+                    )
+                }
             }
         };
         self.sequence = self.sequence.wrapping_add(1);
@@ -380,13 +666,15 @@ impl LiveState {
             endpoint,
             etag,
             sequence: self.sequence,
+            session: self.session.clone(),
         };
         self.permitted_at = after(now.monotonic, Duration::from_secs(1));
+        self.outstanding.insert(request.sequence);
         self.pending = Some(request.clone());
         Some(request)
     }
 
-    /// True only when this pending request was accepted and its response applied successfully.
+    /// Legacy boolean adapter. Production callers must use finish_batch and acknowledge storage.
     pub fn finish(
         &mut self,
         request: Request,
@@ -394,10 +682,41 @@ impl LiveState {
         feed: &mut Feed,
         now: Clock,
     ) -> bool {
+        !matches!(
+            self.finish_batch(request, result, feed, now),
+            Completion::Ignored
+        )
+    }
+
+    pub fn finish_batch(
+        &mut self,
+        request: Request,
+        result: Result<Response, Error>,
+        feed: &mut Feed,
+        now: Clock,
+    ) -> Completion {
+        // Even cancelled replies consume shared transport budget. Never apply stale payloads.
+        if request.session != self.session {
+            return Completion::Ignored;
+        }
+        // Keep the historical Events-only cancellation contract for library callers.
+        if !self.resource_plan && self.pending.as_ref() != Some(&request) {
+            self.outstanding.remove(&request.sequence);
+            return Completion::Ignored;
+        }
+        if self.outstanding.remove(&request.sequence)
+            && let Ok(response) = &result
+        {
+            self.account_response(response, now);
+        }
         if self.pending.as_ref() != Some(&request) {
-            return false;
+            return Completion::Ignored;
         }
         self.pending = None;
+        let discard = self.discard_sequence.take() == Some(request.sequence);
+        if discard && request.resource_context().is_some() {
+            return Completion::Ignored;
+        }
         let response = match result {
             Ok(response) => response,
             Err(error) => {
@@ -407,26 +726,23 @@ impl LiveState {
                     Duration::ZERO,
                     now,
                 );
-                return false;
+                return Completion::Ignored;
             }
         };
-        self.update_budget(&response, now);
-        let retry = retry_after(&response, now.wall);
-        let delay = budget_delay(self.rate_remaining, self.rate_reset, now.wall).max(retry);
-        self.permitted_at = self.permitted_at.max(after(now.monotonic, delay));
-        self.waiting = if retry.is_zero()
-            && ((self.rate_remaining == Some(0) && self.rate_reset.is_none())
-                || (matches!(response.status, 403 | 429)
-                    && (self.rate_remaining != Some(0) || self.rate_reset.is_none())))
+        if self.resource_plan
+            && response.status == 403
+            && request.is_event_feed()
+            && self.rate_remaining != Some(0)
+            && retry_after(&response, now.wall).is_zero()
+            && permission_denied(&response)
+            && let Some(id) = request.repository_id()
         {
-            Some(WaitTiming::Unknown)
-        } else if delay > Duration::from_secs(1) {
-            Some(WaitTiming::Known)
-        } else {
-            None
-        };
+            self.events_disabled.insert(id);
+            self.errors.insert(Some(id), "GitHub HTTP 403. Events stream suspended until explicit refresh; check permissions/SSO.".to_owned());
+            return Completion::Ignored;
+        }
         if response.status == 451
-            && let RequestKind::Events { id, .. } = request.kind
+            && let Some(id) = request.repository_id()
             && let Some(poll) = self.polls.get_mut(&id)
         {
             let reason = "GitHub HTTP 451 (UnavailableForLegalReasons). Repository polling suspended until explicit refresh.";
@@ -434,7 +750,15 @@ impl LiveState {
             poll.page = 1;
             poll.pending_etag = None;
             self.errors.insert(Some(id), reason.to_owned());
-            return false;
+            for job in &mut self.resource_jobs {
+                if job.scope.repository_id == id {
+                    job.rebase();
+                }
+            }
+            return Completion::Ignored;
+        }
+        if request.resource_context().is_some() {
+            return self.finish_resource(&request, &response, now);
         }
         let valid_status = response.status == 200
             || (response.status == 304
@@ -454,19 +778,98 @@ impl LiveState {
                 retry_after(&response, now.wall),
                 now,
             );
-            return false;
+            return Completion::Ignored;
+        }
+        if discard {
+            if let RequestKind::Events { id, .. } = request.kind
+                && let Some(poll) = self.polls.get_mut(&id)
+            {
+                poll.page = 1;
+                poll.pending_etag = None;
+            }
+            return Completion::Ignored;
         }
         match self.apply(&request, &response, feed, now) {
             Ok(()) => {
                 self.failures = 0;
                 self.errors.remove(&request.kind.error_key());
-                true
+                Completion::AppliedQuietly
             }
             Err(message) => {
                 self.fail(&request, message, Duration::ZERO, now);
-                false
+                Completion::Ignored
             }
         }
+    }
+
+    /// Account for a discarded transport reply without applying its payload.
+    /// Outstanding identities survive pause/refresh; unrelated pending work is untouched.
+    pub fn account_discarded_response(
+        &mut self,
+        request: &Request,
+        response: Option<&Response>,
+        now: Clock,
+    ) {
+        if request.session != self.session || !self.outstanding.remove(&request.sequence) {
+            return;
+        }
+        self.permitted_at = self
+            .permitted_at
+            .max(after(now.monotonic, Duration::from_secs(1)));
+        if let Some(response) = response {
+            self.account_response(response, now);
+        }
+        if self.pending.as_ref() != Some(request) {
+            return;
+        }
+        self.pending = None;
+        if self.discard_sequence == Some(request.sequence) {
+            self.discard_sequence = None;
+        }
+        match &request.kind {
+            RequestKind::Resource { scope, kind, .. } => {
+                if let Some(job) = self
+                    .resource_jobs
+                    .iter_mut()
+                    .find(|job| job.scope == *scope && job.kind == *kind)
+                {
+                    job.rebase();
+                }
+            }
+            RequestKind::Events { id, .. } => {
+                if let Some(poll) = self.polls.get_mut(id) {
+                    poll.page = 1;
+                    poll.pending_etag = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn account_response(&mut self, response: &Response, now: Clock) {
+        self.update_budget(response, now);
+        let retry = retry_after(response, now.wall);
+        let conservative =
+            if response.status == 429 || (response.status == 403 && !permission_denied(response)) {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            };
+        let delay = budget_delay(self.rate_remaining, self.rate_reset, now.wall)
+            .max(retry)
+            .max(conservative);
+        self.permitted_at = self.permitted_at.max(after(now.monotonic, delay));
+        self.waiting = if retry.is_zero()
+            && ((self.rate_remaining == Some(0) && self.rate_reset.is_none())
+                || (matches!(response.status, 403 | 429)
+                    && (self.rate_remaining != Some(0) || self.rate_reset.is_none())))
+        {
+            Some(WaitTiming::Unknown)
+        } else if delay > Duration::from_secs(1) {
+            Some(WaitTiming::Known)
+        } else {
+            None
+        };
     }
 
     fn apply(
@@ -476,20 +879,23 @@ impl LiveState {
         feed: &mut Feed,
         now: Clock,
     ) -> Result<(), &'static str> {
-        match request.kind {
+        match request.kind.clone() {
             RequestKind::Account => {
                 let account: Actor = serde_json::from_slice(&response.body)
                     .map_err(|_| "Invalid GitHub account response")?;
                 if account.id == 0 || account.login.trim().is_empty() {
                     return Err("Invalid GitHub account identity");
                 }
-                if self
-                    .account
-                    .as_ref()
-                    .is_some_and(|previous| previous.id != account.id)
-                {
+                if self.account.as_ref().is_some_and(|previous| {
+                    previous.id != account.id
+                        || (self.resource_plan && previous.login != account.login)
+                }) {
                     *feed = Feed::default();
                     self.polls.clear();
+                    self.events_disabled.clear();
+                    self.resource_jobs.clear();
+                    self.resource_errors.clear();
+                    self.durable = None;
                     self.errors.clear();
                 }
                 self.account = Some(account);
@@ -538,12 +944,16 @@ impl LiveState {
                         poll.name = name;
                         self.polls.insert(repo.id, poll);
                     }
+                    if self.resource_plan {
+                        self.sync_resource_jobs(now);
+                    }
                     feed.set_repositories(self.catalog.values().cloned().collect());
                     self.errors
                         .retain(|key, _| key.is_none_or(|id| self.polls.contains_key(&id)));
                     self.discovery = Discovery::Complete;
                 }
             }
+            RequestKind::Resource { .. } => unreachable!("resource completion handled separately"),
             RequestKind::Events { id, page } => {
                 let events = if response.status == 304 {
                     Vec::new()
@@ -591,6 +1001,180 @@ impl LiveState {
         Ok(())
     }
 
+    fn sync_resource_jobs(&mut self, now: Clock) {
+        let Some(account) = &self.account else { return };
+        let mut old = std::mem::take(&mut self.resource_jobs);
+        for repo in self.catalog.values() {
+            let Ok(scope) = ResourceScope::new("github.com", account.id, repo.id, &repo.full_name)
+            else {
+                continue;
+            };
+            for kind in ResourceKind::ALL {
+                let job = if let Some(index) = old
+                    .iter()
+                    .position(|job| job.scope == scope && job.kind == kind)
+                {
+                    old.remove(index)
+                } else {
+                    ResourceJob {
+                        scope: scope.clone(),
+                        kind,
+                        page: 1,
+                        cache: Vec::new(),
+                        staged: Vec::new(),
+                        warm: false,
+                        watched: true,
+                        blocked: false,
+                        due: now.monotonic,
+                        last_finished: None,
+                        server_interval: Duration::ZERO,
+                    }
+                };
+                self.resource_jobs.push(job);
+            }
+        }
+        self.resource_errors
+            .retain(|(id, _), _| self.catalog.contains_key(id));
+    }
+
+    fn resource_error(&mut self, request: &Request, message: &str, deadline: Instant, now: Clock) {
+        if let Some((scope, kind)) = request.resource_context() {
+            self.resource_errors.insert(
+                (scope.repository_id, resource_index(kind)),
+                message.to_owned(),
+            );
+            if let Some(job) = self
+                .resource_jobs
+                .iter_mut()
+                .find(|job| job.scope == scope && job.kind == kind)
+            {
+                job.rebase();
+                job.last_finished = Some(now.monotonic);
+                // Failed cycles yield to healthy jobs even at the global retry deadline.
+                job.due = after(deadline, Duration::from_secs(1));
+            }
+        }
+    }
+
+    fn finish_resource(
+        &mut self,
+        request: &Request,
+        response: &Response,
+        now: Clock,
+    ) -> Completion {
+        let RequestKind::Resource { scope, kind, page } = &request.kind else {
+            return Completion::Ignored;
+        };
+        let Some(index) = self
+            .resource_jobs
+            .iter()
+            .position(|job| job.scope == *scope && job.kind == *kind && job.watched)
+        else {
+            return Completion::Ignored;
+        };
+        // Only explicit permission evidence makes a 403 capability-local.
+        if response.status == 404
+            || (response.status == 403
+                && self.rate_remaining != Some(0)
+                && retry_after(response, now.wall).is_zero()
+                && permission_denied(response))
+        {
+            self.resource_jobs[index].blocked = true;
+            self.resource_error(request, "GitHub resource unavailable. Stream suspended until explicit refresh; check permissions/SSO.", now.monotonic, now);
+            return Completion::Ignored;
+        }
+        if !matches!(response.status, 200 | 304) {
+            self.fail(
+                request,
+                &format!(
+                    "GitHub HTTP {}. Resource request failed; retrying with backoff.",
+                    response.status
+                ),
+                retry_after(response, now.wall),
+                now,
+            );
+            return Completion::Ignored;
+        }
+        if let Some(seconds) = response
+            .header("x-poll-interval")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+        {
+            self.resource_jobs[index].server_interval = Duration::from_secs(seconds);
+        }
+        let parsed = if response.status == 304 {
+            self.resource_jobs[index]
+                .cache
+                .iter()
+                .find(|cached| cached.endpoint == request.endpoint)
+                .cloned()
+                .map(|mut cached| {
+                    if let Some(etag) = response.header("etag") {
+                        cached.etag = Some(etag.to_owned());
+                    }
+                    cached
+                })
+                .ok_or("GitHub resource HTTP 304 without cached page; cycle not applied")
+        } else {
+            resources::parse(*kind, &response.body)
+                .map(|records| ResourcePage {
+                    endpoint: request.endpoint.clone(),
+                    etag: response.header("etag").map(str::to_owned),
+                    records,
+                    has_next: has_next(response),
+                })
+                .map_err(|_| "Invalid GitHub native resource response; cycle not applied")
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.fail(request, message, Duration::ZERO, now);
+                return Completion::Ignored;
+            }
+        };
+        if *kind == ResourceKind::Branches && *page == 3 && parsed.has_next {
+            self.fail(
+                request,
+                "GitHub branch inventory exceeds three pages; incomplete inventory not applied",
+                Duration::ZERO,
+                now,
+            );
+            return Completion::Ignored;
+        }
+        let job = &mut self.resource_jobs[index];
+        if *page == 1 {
+            job.staged.clear();
+        }
+        let more = *kind == ResourceKind::Branches && parsed.has_next;
+        job.staged.push(parsed);
+        self.failures = 0;
+        self.resource_errors
+            .remove(&(scope.repository_id, resource_index(*kind)));
+        if more {
+            job.page += 1;
+            job.due = now.monotonic;
+            return Completion::AppliedQuietly;
+        }
+        let snapshot = ResourceSnapshot {
+            token: request.request_key(),
+            scope: scope.clone(),
+            kind: *kind,
+            observed_at: chrono::DateTime::<chrono::Utc>::from(now.wall)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            records: job
+                .staged
+                .iter()
+                .flat_map(|page| page.records.iter().cloned())
+                .collect(),
+            baseline: !job.warm,
+        };
+        self.durable = Some(DurableSnapshot {
+            snapshot: snapshot.clone(),
+            pages: std::mem::take(&mut job.staged),
+        });
+        Completion::ResourceSnapshot(snapshot)
+    }
+
     fn update_budget(&mut self, response: &Response, now: Clock) {
         let wall_seconds = now
             .wall
@@ -627,8 +1211,12 @@ impl LiveState {
         let deadline = after(now.monotonic, retry.max(Duration::from_secs(seconds)));
         self.permitted_at = self.permitted_at.max(deadline);
         self.waiting.get_or_insert(WaitTiming::Known);
-        self.errors
-            .insert(request.kind.error_key(), message.to_owned());
+        if request.resource_context().is_some() {
+            self.resource_error(request, message, self.permitted_at, now);
+        } else {
+            self.errors
+                .insert(request.kind.error_key(), message.to_owned());
+        }
         if let RequestKind::Events { id, .. } = request.kind
             && let Some(poll) = self.polls.get_mut(&id)
         {
@@ -637,6 +1225,39 @@ impl LiveState {
             poll.due = deadline;
         }
     }
+}
+
+// Error text is used only as classification metadata, never surfaced or logged.
+fn permission_denied(response: &Response) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return false;
+    };
+    let Some(message) = body.get("message").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    if ["rate limit", "secondary", "abuse"]
+        .iter()
+        .any(|term| message.contains(term))
+    {
+        return false;
+    }
+    [
+        "permission",
+        "resource not accessible",
+        "saml",
+        "sso",
+        "requires authentication",
+    ]
+    .iter()
+    .any(|term| message.contains(term))
+}
+
+fn resource_index(kind: ResourceKind) -> usize {
+    ResourceKind::ALL
+        .iter()
+        .position(|k| *k == kind)
+        .expect("all resource kinds")
 }
 
 fn has_next(response: &Response) -> bool {

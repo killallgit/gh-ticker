@@ -1,6 +1,12 @@
 # GitHub request-volume diagnosis (gh-ticker-7rs.1)
 
-## Observations
+## Historical scope (documentation review: 2026-12-05)
+
+This document preserves the earlier `gh-ticker-7rs.1/.2` **Events-primary** inspection and remediation plan. The original inspection date is not recorded here; the review date above is not a claim that these measurements were taken again. All account/catalog counts, request traces, source references and proof below describe that earlier implementation.
+
+The current collector polls seven native resource families using existing `gh` authentication and numeric repository-ID routes. Supplementary Events are now raw-only. Watching is implemented separately from participation/display; inline Filters/Settings share the primary window, and ordinary footer counts/source text and visible pager/grouping controls are removed. The historical Events-only fan-out arithmetic is not a current demand measurement or a full cost model for seven resource jobs plus supplementary requests. See [current inventory](github-data-inventory.md), [product behavior](../PRODUCT.md) and [current verification status](e2e-verification.md).
+
+## Historical observations
 
 The reported symptom is continuous requests and frequent budget exhaustion. The
 continuous demand is reproducible; historical exhaustion is **not** reproduced by
@@ -89,8 +95,9 @@ stale replies. No production scheduling behavior changes in this diagnostic bead
   nonblocking countdown/unknown-timing feedback; details below. Existing pacing
   applies to every actual request, including discovery and pagination; no demand
   estimator based on displayed event counts was added.
-- **gh-ticker-7rs.3:** explicit watching separate from participation/display, with
-  safe discovery inheritance, to remove unintended repository demand.
+- **gh-ticker-7rs.3 (planned at inspection; now implemented):** explicit watching
+  separate from participation/display, with safe discovery inheritance, to remove
+  unintended repository demand.
 
 ## Remediation (gh-ticker-7rs.2)
 
@@ -118,8 +125,9 @@ Rendering reads state and the existing UI clock without scheduling a request.
 Deterministic tests cover headerless-budget retention/expiry, unchanged 304
 accounting, known/unknown footer timing, countdown rounding, server constraints,
 source/participation gates, read-only updates, and refresh/mode deadline safety.
-Native UI validation is incomplete and further UI testing was explicitly deferred
-by the user; see [verification status](e2e-verification.md). The historical
+Native UI validation was incomplete at this remediation stage and further testing
+was then deferred by the user. Later historical results and the pending current
+resource-suite rerun are separated in [verification status](e2e-verification.md). The historical
 exhaustion report remains unproven; these changes do not assert its root cause.
 
 If exhaustion recurs, capture the bounded Debug metadata before restarting:

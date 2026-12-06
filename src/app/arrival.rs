@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use iced::advanced::Renderer as _;
 
-pub(super) const DURATION: Duration = Duration::from_millis(700);
+pub(super) const DURATION: Duration = Duration::from_millis(900);
+pub(super) const CADENCE: Duration = Duration::from_secs(1);
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
     widget::{Operation, Tree, tree},

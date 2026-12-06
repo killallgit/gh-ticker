@@ -1,5 +1,43 @@
 use chrono::{DateTime, TimeZone, Timelike};
 
+/// Compare instants, not RFC3339 spellings (offsets and precision can differ).
+/// Invalid timestamps sort before valid ones, deterministically by raw text.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    match (
+        DateTime::parse_from_rfc3339(a),
+        DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+pub fn tooltip(
+    activity: &crate::sources::github::ActivityRecord,
+    origin: crate::sources::github::EventOrigin,
+) -> String {
+    if let Some(occurred) = activity.occurred_at() {
+        format!(
+            "Occurred {occurred} · {}; event time, not poll time",
+            origin.label()
+        )
+    } else {
+        let mut label = format!(
+            "Observed {} · {}; observation time, not occurrence time",
+            activity.sort_at(),
+            origin.label()
+        );
+        if let Some(updated) = activity.source_updated_at() {
+            label.push_str(&format!(
+                " · Source updated {updated} (not occurrence time)"
+            ));
+        }
+        label
+    }
+}
+
 pub fn label<Tz: TimeZone>(timestamp: &str, now: &DateTime<Tz>) -> String {
     let Ok(event) = DateTime::parse_from_rfc3339(timestamp) else {
         return "Unknown time".to_owned();
@@ -20,9 +58,54 @@ pub fn label<Tz: TimeZone>(timestamp: &str, now: &DateTime<Tz>) -> String {
     }
 }
 
+/// Row metadata includes seconds, so events in the same polling batch are
+/// distinguishable without hovering. Callers label observation vs occurrence.
+pub fn detail_label<Tz: TimeZone>(timestamp: &str, now: &DateTime<Tz>) -> String {
+    let Ok(event) = DateTime::parse_from_rfc3339(timestamp) else {
+        return "Unknown time".to_owned();
+    };
+    let event = event.with_timezone(&now.timezone());
+    let days = now
+        .date_naive()
+        .signed_duration_since(event.date_naive())
+        .num_days();
+    let (is_pm, hour) = event.hour12();
+    let clock = format!(
+        "{hour}:{:02}:{:02} {}",
+        event.minute(),
+        event.second(),
+        if is_pm { "PM" } else { "AM" }
+    );
+    match days {
+        1 => format!("Yesterday · {clock}"),
+        2.. => format!("{days}d ago · {clock}"),
+        _ => clock,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_details_show_seconds_and_keep_day_context() {
+        let now = DateTime::parse_from_rfc3339("2026-04-10T16:00:00+00:00").unwrap();
+        assert_eq!(detail_label("2026-04-10T15:04:17Z", &now), "3:04:17 PM");
+        assert_eq!(
+            detail_label("2026-04-09T15:04:18Z", &now),
+            "Yesterday · 3:04:18 PM"
+        );
+        assert_eq!(
+            detail_label("2026-04-08T15:04:19Z", &now),
+            "2d ago · 3:04:19 PM"
+        );
+        assert_eq!(detail_label("bad", &now), "Unknown time");
+        let local = DateTime::parse_from_rfc3339("2026-04-10T00:30:00-07:00").unwrap();
+        assert_eq!(
+            detail_label("2026-04-10T06:45:21Z", &local),
+            "Yesterday · 11:45:21 PM"
+        );
+    }
 
     #[test]
     fn today_uses_twelve_hour_clock() {

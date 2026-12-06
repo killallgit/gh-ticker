@@ -3,6 +3,11 @@ use serde::{Deserialize, Serialize};
 pub const WIDTH: f32 = 420.0;
 pub const HEIGHT: f32 = 480.0;
 pub const BAR_HEIGHT: f32 = 28.0;
+pub const OUTER_INSET: f32 = 8.0;
+// The expanded stream starts with flush chrome; only its bottom edge is inset.
+pub const STREAM_INSET_HEIGHT: f32 = OUTER_INSET;
+pub const CONFIG_INSET_HEIGHT: f32 = 2.0 * OUTER_INSET;
+pub const COLLAPSED_HEIGHT: f32 = BAR_HEIGHT + 2.0 * OUTER_INSET;
 pub const FOOTER_HEIGHT: f32 = 30.0;
 pub const MIN_WIDTH: f32 = 320.0;
 pub const MAX_WIDTH: f32 = 1600.0;
@@ -21,6 +26,32 @@ impl Default for WindowPreferences {
             height: None,
         }
     }
+}
+
+/// Fit both dimensions, even when a screen is smaller than our normal minimum.
+pub fn clamp_to_monitor(size: [f32; 2], monitor: Option<[f32; 2]>) -> [f32; 2] {
+    let Some(monitor) = monitor else { return size };
+    std::array::from_fn(|axis| {
+        if monitor[axis].is_finite() && monitor[axis] > 0.0 {
+            size[axis].min(monitor[axis])
+        } else {
+            size[axis]
+        }
+    })
+}
+
+pub fn configuration_size(preferences: &WindowPreferences, monitor: Option<[f32; 2]>) -> [f32; 2] {
+    let width = if preferences.width.is_finite() && preferences.width >= 640.0 {
+        preferences.width.clamp(640.0, MAX_WIDTH)
+    } else {
+        840.0
+    };
+    let height = preferences
+        .height
+        .filter(|height| height.is_finite())
+        .unwrap_or(640.0)
+        .clamp(400.0, MAX_HEIGHT);
+    clamp_to_monitor([width, height], monitor)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +124,7 @@ impl LayoutMeasurements {
             WIDTH
         };
         if collapsed {
-            return [width, BAR_HEIGHT];
+            return [width, COLLAPSED_HEIGHT];
         }
         if let Some(height) = preferences.height.filter(|height| height.is_finite()) {
             return [width, height.clamp(surface.min_height(), MAX_HEIGHT)];
@@ -123,8 +154,15 @@ impl LayoutMeasurements {
             .filter(|height| height.is_finite() && *height > 0.0)
             .map_or(cap, |height| cap.min(height * 0.85))
             .max(surface.min_height());
+        let inset_height = if surface == Surface::Stream {
+            STREAM_INSET_HEIGHT
+        } else {
+            CONFIG_INSET_HEIGHT
+        };
         let height = natural
-            .map_or(HEIGHT, |height| height + BAR_HEIGHT + FOOTER_HEIGHT)
+            .map_or(HEIGHT, |height| {
+                height + BAR_HEIGHT + FOOTER_HEIGHT + inset_height
+            })
             .ceil()
             .clamp(surface.min_height(), cap);
         [width, height]

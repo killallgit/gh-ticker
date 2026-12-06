@@ -577,7 +577,8 @@ fn footer_budget_wait_accounts_for_server_interval_and_repository_gates() {
         Some("Resuming in 01:59")
     );
     let mut filters = Filters::default();
-    filters.set_repository(201, false);
+    // Display exclusions no longer stop collection after watch migration.
+    filters.set_repository_watched(201, false);
     assert!(
         state
             .waiting_status(&filters, PollInterval::default(), clock(base, 3))
@@ -715,17 +716,19 @@ fn invalid_event_batches_are_not_accepted_or_ingested() {
 }
 
 #[test]
-fn hidden_repositories_are_not_polled() {
+fn shown_but_unwatched_repositories_are_not_polled() {
     let base = Instant::now();
     let (mut state, _) = ready(base);
     let mut filters = Filters::default();
-    filters.set_repository(201, false);
+    // Legacy tests used display-off here; collection now has its own preference.
+    filters.set_repository_watched(201, false);
+    assert!(filters.repository_allowed(201, "sample-org/widget-api"));
     assert!(
         state
             .next_request(&filters, PollInterval::default(), clock(base, 2))
             .is_none()
     );
-    filters.set_repository(201, true);
+    filters.set_repository_watched(201, true);
     assert!(
         state
             .next_request(&filters, PollInterval::default(), clock(base, 2))
@@ -734,11 +737,11 @@ fn hidden_repositories_are_not_polled() {
 }
 
 #[test]
-fn disabled_owner_is_not_polled_but_an_explicit_child_can_be() {
+fn unwatched_owner_baseline_is_not_polled_but_an_explicit_child_can_be() {
     let base = Instant::now();
     let (mut state, _) = ready(base);
     let mut filters = Filters::default();
-    filters.set_owner("sample-org", false);
+    filters.set_owner_watched("sample-org", false);
     assert!(
         state
             .next_request(&filters, PollInterval::default(), clock(base, 2))
@@ -1271,6 +1274,470 @@ fn forbidden_still_uses_global_backoff_and_is_not_a_legal_block() {
             )
             .is_some()
     );
+}
+
+#[test]
+fn hidden_but_watched_repositories_keep_polling_and_wait_feedback() {
+    let base = Instant::now();
+    let (mut state, mut feed) = ready(base);
+    let mut filters = Filters::default();
+    filters.set_repository_watched(201, true);
+    filters.set_repository(201, false);
+    state.reconcile_collection(&filters);
+    assert!(!filters.repository_allowed(201, "sample-org/widget-api"));
+    let request = state
+        .next_request(&filters, PollInterval::default(), clock(base, 2))
+        .unwrap();
+    assert!(state.finish(
+        request,
+        Ok(response(200, events(), &[("retry-after", "90")])),
+        &mut feed,
+        clock(base, 2),
+    ));
+    assert_eq!(feed.events.len(), 1);
+    assert_eq!(
+        state
+            .waiting_status(&filters, PollInterval::default(), clock(base, 3))
+            .as_deref(),
+        Some("Resuming in 01:29")
+    );
+    assert!(
+        state
+            .next_request(&filters, PollInterval::default(), clock(base, 92))
+            .is_some()
+    );
+}
+
+#[test]
+fn actor_and_type_filters_preserve_requests_inflight_pages_and_raw_receipts() {
+    use gh_ticker::{event_archive::EventArchive, sources::github::FeedEvent};
+
+    let base = Instant::now();
+    let raw = events()[0].clone();
+    let event = FeedEvent::from_value(raw.clone()).unwrap();
+    let mut baseline = None;
+    for scope in [
+        "none",
+        "actor",
+        "type",
+        "repository-type",
+        "all-repository-types",
+        "combined",
+    ] {
+        let (mut state, mut feed) = ready(base);
+        let mut filters = Filters::default();
+        filters.reconcile_repositories(&feed.repositories);
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .unwrap();
+        assert_eq!(
+            request.endpoint,
+            "/repos/sample-org/widget-api/events?per_page=100&page=1"
+        );
+        assert!(request.etag.is_none());
+
+        // Change display settings while the first page is in flight. Collection
+        // reconciliation must neither discard that reply nor reset pagination.
+        match scope {
+            "none" => {}
+            "actor" => filters.set_actor(event.actor().id, false),
+            "type" => filters.set_kind(event.kind().into(), false),
+            "repository-type" => filters.set_repository_kind(201, event.kind().into(), false),
+            "all-repository-types" => filters.set_all_repository_kinds(201, false),
+            "combined" => {
+                filters.set_actor(event.actor().id, false);
+                filters.set_kind(event.kind().into(), false);
+                filters.set_all_repository_kinds(201, false);
+            }
+            _ => unreachable!(),
+        }
+        state.reconcile_collection(&filters);
+        assert_eq!(filters.allows(&event), scope == "none");
+        assert!(filters.repository_watched(201, "sample-org/widget-api"));
+
+        let path = std::env::temp_dir().join(format!(
+            "gh-ticker-display-filter-{}-{}-{scope}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut archive = EventArchive::open(&path).unwrap();
+        let reply = response(
+            200,
+            json!([raw.clone(), raw.clone()]),
+            &[
+                ("etag", "cached"),
+                ("x-poll-interval", "120"),
+                ("link", "<ignored>; rel=\"next\""),
+            ],
+        );
+        // Exercise the raw-receipt boundary separately from live dedup/display.
+        // App's raw_received_events_are_archived_before_deduplication_and_filters
+        // test covers the production archive-before-finish orchestration.
+        let receipts: Vec<Value> = serde_json::from_slice(&reply.body).unwrap();
+        archive.append("github", "live", &receipts).unwrap();
+        assert!(state.finish(request, Ok(reply), &mut feed, clock(base, 2)));
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(
+            feed.events
+                .iter()
+                .filter(|entry| filters.allows_activity(&entry.event))
+                .count(),
+            usize::from(scope == "none")
+        );
+        drop(archive);
+        let archive = EventArchive::open(&path).unwrap();
+        assert_eq!(
+            archive.recent("github", "live", 10).unwrap(),
+            vec![raw.clone(); 2]
+        );
+        drop(archive);
+        std::fs::remove_file(path).unwrap();
+
+        let mut trace = Vec::new();
+        for second in [2, 3, 3, 4, 122, 123, 123, 124] {
+            state.reconcile_collection(&filters);
+            let next = state.next_request(&filters, PollInterval::default(), clock(base, second));
+            trace.push(
+                next.as_ref()
+                    .map(|request| (second, request.endpoint.clone(), request.etag.clone())),
+            );
+            if let Some(request) = next {
+                let reply = if second == 3 {
+                    assert!(request.endpoint.ends_with("page=2"));
+                    response(200, json!([]), &[])
+                } else {
+                    assert_eq!(second, 123);
+                    assert!(request.endpoint.ends_with("page=1"));
+                    assert_eq!(request.etag.as_deref(), Some("cached"));
+                    response(304, json!(null), &[])
+                };
+                assert!(state.finish(request, Ok(reply), &mut feed, clock(base, second)));
+            }
+        }
+        assert_eq!(trace.iter().flatten().count(), 2);
+        if let Some(expected) = &baseline {
+            assert_eq!(&trace, expected, "{scope}");
+        } else {
+            baseline = Some(trace);
+        }
+        filters.reset_display();
+        state.reconcile_collection(&filters);
+        assert!(filters.allows_activity(&feed.events[0].event));
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 125))
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn participation_gates_saved_watch_and_wait_feedback() {
+    let base = Instant::now();
+    for owner in [false, true] {
+        let (mut state, mut feed) = ready(base);
+        let mut filters = Filters::default();
+        filters.set_repository_watched(201, true);
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .unwrap();
+        state.finish(
+            request,
+            Ok(response(200, json!([]), &[("retry-after", "90")])),
+            &mut feed,
+            clock(base, 2),
+        );
+        if owner {
+            filters.set_owner_participating("sample-org", false);
+        } else {
+            filters.set_repository_participating(201, false);
+        }
+        state.reconcile_collection(&filters);
+        assert!(
+            state
+                .waiting_status(&filters, PollInterval::default(), clock(base, 3))
+                .is_none()
+        );
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 92))
+                .is_none()
+        );
+        if owner {
+            filters.set_owner_participating("sample-org", true);
+        } else {
+            filters.set_repository_participating(201, true);
+        }
+        state.reconcile_collection(&filters);
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 92))
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn off_on_discards_inflight_events_but_keeps_budget_and_resets_pagination() {
+    let base = Instant::now();
+    for page_two in [false, true] {
+        let (mut state, mut feed) = ready(base);
+        let mut filters = Filters::default();
+        let mut request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .unwrap();
+        if page_two {
+            assert!(state.finish(
+                request,
+                Ok(response(
+                    200,
+                    json!([]),
+                    &[("etag", "candidate"), ("link", "<ignored>; rel=\"next\"")]
+                )),
+                &mut feed,
+                clock(base, 2)
+            ));
+            request = state
+                .next_request(&filters, PollInterval::default(), clock(base, 3))
+                .unwrap();
+            assert!(request.endpoint.ends_with("page=2"));
+        }
+        filters.set_repository_watched(201, false);
+        state.reconcile_collection(&filters);
+        filters.set_repository_watched(201, true);
+        state.reconcile_collection(&filters);
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 4))
+                .is_none(),
+            "pending request must still be drained"
+        );
+        assert!(!state.finish(
+            request,
+            Ok(response(
+                200,
+                events(),
+                &[
+                    ("etag", "discarded"),
+                    ("link", "<ignored>; rel=\"next\""),
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "1100")
+                ]
+            )),
+            &mut feed,
+            clock(base, 4)
+        ));
+        assert!(feed.events.is_empty());
+        assert!(state.problem().is_none());
+        assert!(
+            state
+                .debug_summary(clock(base, 4))
+                .contains("rate_remaining: Some(0) rate_reset_unix: Some(1100)")
+        );
+        assert_eq!(
+            state
+                .waiting_status(&filters, PollInterval::default(), clock(base, 4))
+                .as_deref(),
+            Some("Resuming in 01:37")
+        );
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 100))
+                .is_none()
+        );
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 101))
+            .unwrap();
+        assert!(request.endpoint.ends_with("page=1"));
+        assert!(request.etag.is_none());
+        // A later success must not commit the old pagination candidate or inherit discard.
+        assert!(state.finish(
+            request,
+            Ok(response(200, json!([]), &[])),
+            &mut feed,
+            clock(base, 101)
+        ));
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 161))
+            .unwrap();
+        assert!(request.etag.is_none());
+    }
+}
+
+#[test]
+fn reconciliation_resets_idle_pagination_without_bypassing_dispatch_spacing() {
+    let base = Instant::now();
+    let (mut state, mut feed) = ready(base);
+    let mut filters = Filters::default();
+    let request = state
+        .next_request(&filters, PollInterval::default(), clock(base, 2))
+        .unwrap();
+    state.finish(
+        request,
+        Ok(response(
+            200,
+            json!([]),
+            &[("etag", "candidate"), ("link", "<ignored>; rel=\"next\"")],
+        )),
+        &mut feed,
+        clock(base, 2),
+    );
+    filters.set_repository_watched(201, false);
+    state.reconcile_collection(&filters);
+    filters.set_repository_watched(201, true);
+    state.reconcile_collection(&filters);
+    assert!(
+        state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .is_none()
+    );
+    let request = state
+        .next_request(&filters, PollInterval::default(), clock(base, 3))
+        .unwrap();
+    assert!(request.endpoint.ends_with("page=1"));
+    assert!(request.etag.is_none());
+    state.finish(
+        request,
+        Ok(response(200, json!([]), &[])),
+        &mut feed,
+        clock(base, 3),
+    );
+    let request = state
+        .next_request(&filters, PollInterval::default(), clock(base, 63))
+        .unwrap();
+    assert!(request.etag.is_none());
+}
+
+#[test]
+fn discarded_requests_still_report_transport_http_and_legal_errors() {
+    let base = Instant::now();
+    for status in [None, Some(429), Some(451)] {
+        let (mut state, mut feed) = ready(base);
+        let mut filters = Filters::default();
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .unwrap();
+        filters.set_repository_watched(201, false);
+        state.reconcile_collection(&filters);
+        filters.set_repository_watched(201, true);
+        state.reconcile_collection(&filters);
+        let result = status.map_or(Err(Error::Timeout), |status| {
+            Ok(response(
+                status,
+                json!({}),
+                &[("retry-after", "90"), ("x-ratelimit-remaining", "4")],
+            ))
+        });
+        assert!(!state.finish(request, result, &mut feed, clock(base, 2)));
+        assert!(state.problem().is_some());
+        assert!(feed.events.is_empty());
+        assert_eq!(
+            state.blocked_repositories().len(),
+            usize::from(status == Some(451))
+        );
+        if status.is_some() {
+            assert!(
+                state
+                    .debug_summary(clock(base, 2))
+                    .contains("rate_remaining: Some(4)")
+            );
+            assert!(
+                state
+                    .next_request(&filters, PollInterval::default(), clock(base, 91))
+                    .is_none()
+            );
+            if status == Some(429) {
+                assert_eq!(
+                    state
+                        .waiting_status(&filters, PollInterval::default(), clock(base, 3))
+                        .as_deref(),
+                    Some("Resuming in 01:29")
+                );
+                assert!(
+                    state
+                        .next_request(&filters, PollInterval::default(), clock(base, 92))
+                        .is_some()
+                );
+            }
+        } else {
+            assert!(
+                state
+                    .next_request(&filters, PollInterval::default(), clock(base, 61))
+                    .is_none()
+            );
+            assert!(
+                state
+                    .next_request(&filters, PollInterval::default(), clock(base, 62))
+                    .is_some()
+            );
+        }
+    }
+}
+
+#[test]
+fn pause_and_refresh_clear_discard_without_accepting_stale_replies() {
+    let base = Instant::now();
+    for refresh in [false, true] {
+        let (mut state, mut feed) = ready(base);
+        let mut filters = Filters::default();
+        let old = state
+            .next_request(&filters, PollInterval::default(), clock(base, 2))
+            .unwrap();
+        filters.set_repository_watched(201, false);
+        state.reconcile_collection(&filters);
+        if refresh {
+            state.refresh();
+        } else {
+            state.pause();
+        }
+        filters.set_repository_watched(201, true);
+        state.reconcile_collection(&filters);
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 2))
+                .is_none()
+        );
+        if refresh {
+            for (second, body) in [
+                (3, json!({"id":101,"login":"sample-alex"})),
+                (4, json!([{"id":201,"full_name":"sample-org/widget-api"}])),
+            ] {
+                let request = state
+                    .next_request(&filters, PollInterval::default(), clock(base, second))
+                    .unwrap();
+                assert!(state.finish(
+                    request,
+                    Ok(response(200, body, &[])),
+                    &mut feed,
+                    clock(base, second)
+                ));
+            }
+        }
+        let request = state
+            .next_request(&filters, PollInterval::default(), clock(base, 5))
+            .unwrap();
+        assert!(!state.finish(
+            old,
+            Ok(response(200, events(), &[("retry-after", "900")])),
+            &mut feed,
+            clock(base, 5)
+        ));
+        assert!(state.finish(
+            request,
+            Ok(response(200, events(), &[])),
+            &mut feed,
+            clock(base, 5)
+        ));
+        assert_eq!(feed.events.len(), 1);
+        assert!(
+            state
+                .next_request(&filters, PollInterval::default(), clock(base, 65))
+                .is_some()
+        );
+    }
 }
 
 #[test]

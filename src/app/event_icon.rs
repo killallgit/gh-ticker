@@ -5,21 +5,28 @@ pub(super) fn handle(kind: &str, action: Option<&str>) -> Handle {
         "PullRequestEvent" if action == Some("synchronize") => {
             include_bytes!("../../assets/events/push.svg")
         }
-        "PullRequestEvent" => include_bytes!("../../assets/events/pull-request.svg"),
+        "PullRequestEvent" | "PullRequestObservation" => {
+            include_bytes!("../../assets/events/pull-request.svg")
+        }
         "PullRequestReviewEvent" => include_bytes!("../../assets/events/review.svg"),
-        "IssueCommentEvent" | "PullRequestReviewCommentEvent" | "CommitCommentEvent" => {
+        "IssueCommentEvent"
+        | "PullRequestReviewCommentEvent"
+        | "CommitCommentEvent"
+        | "IssueCommentObservation"
+        | "ReviewCommentObservation" => {
             include_bytes!("../../assets/events/comment.svg")
         }
-        "IssuesEvent" => include_bytes!("../../assets/events/issue.svg"),
-        "PushEvent" => include_bytes!("../../assets/events/push.svg"),
+        "IssuesEvent" | "IssueObservation" => include_bytes!("../../assets/events/issue.svg"),
+        "PushEvent" | "BranchObservation" => include_bytes!("../../assets/events/push.svg"),
         "CreateEvent" => include_bytes!("../../assets/events/create.svg"),
         "DeleteEvent" => include_bytes!("../../assets/events/delete.svg"),
-        "ReleaseEvent" => include_bytes!("../../assets/events/release.svg"),
+        "ReleaseEvent" | "ReleaseObservation" => include_bytes!("../../assets/events/release.svg"),
         "WatchEvent" => include_bytes!("../../assets/events/star.svg"),
         "ForkEvent" => include_bytes!("../../assets/events/fork.svg"),
         "GollumEvent" => include_bytes!("../../assets/events/wiki.svg"),
         "DiscussionEvent" => include_bytes!("../../assets/events/discussion.svg"),
         "MemberEvent" => include_bytes!("../../assets/events/member.svg"),
+        "WorkflowRunObservation" => include_bytes!("../../assets/events/activity.svg"),
         "PublicEvent" => include_bytes!("../../assets/events/public.svg"),
         _ => include_bytes!("../../assets/events/activity.svg"),
     };
@@ -81,6 +88,24 @@ mod tests {
             "WatchEvent",
         ] {
             assert_ne!(handle(kind, None), fallback, "{kind}");
+        }
+    }
+
+    #[test]
+    fn observations_reuse_icons_without_claiming_event_kinds() {
+        for (observed, canonical) in [
+            ("BranchObservation", "PushEvent"),
+            ("PullRequestObservation", "PullRequestEvent"),
+            ("IssueObservation", "IssuesEvent"),
+            ("IssueCommentObservation", "IssueCommentEvent"),
+            ("ReviewCommentObservation", "PullRequestReviewCommentEvent"),
+            ("ReleaseObservation", "ReleaseEvent"),
+        ] {
+            assert_eq!(handle(observed, Some("observed")), handle(canonical, None));
+            assert_eq!(
+                slug(observed, Some("observed")),
+                format!("{observed} - observed")
+            );
         }
     }
 
