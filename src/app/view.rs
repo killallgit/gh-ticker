@@ -16,6 +16,7 @@ use super::components::{search, selection_row, tab_style, table_header, theme};
 use super::{
     App, BAR_HEIGHT, FEED_SCROLL_ID, FilterAction, HISTORY_PAGE_SIZE, Message, Page,
     SubscriptionTab, arrival, event_icon,
+    stable_column::StableColumn,
     subscription_control::{self, action, check, eye, focusable},
 };
 use gh_ticker::sources::github::drilldown::{Grouping, groups};
@@ -77,6 +78,41 @@ fn owner_stats<'a>(
             .unwrap_or(0);
     }
     owners
+}
+
+// Use full-catalog watch state so a watched child keeps its owner in the first
+// section even when search only matches an unwatched sibling.
+fn filter_owner_groups<'a>(
+    catalog: &'a [Repository],
+    query: &str,
+    stats: &BTreeMap<String, OwnerStats>,
+    pinned: Option<&BTreeMap<String, bool>>,
+) -> [Vec<OwnerGroup<'a>>; 2] {
+    let (watched, unwatched): (Vec<_>, Vec<_>) = group_repositories(catalog, query)
+        .into_iter()
+        .partition(|owner| {
+            pinned
+                .and_then(|pins| pins.get(&owner.key))
+                .copied()
+                .unwrap_or(stats[&owner.key].watched > 0)
+        });
+    let mut groups = [watched, unwatched];
+    for owners in &mut groups {
+        // Keep checked/mixed owners before entirely unchecked owners, preserving
+        // alphabetical order within each state.
+        owners.sort_by_key(|owner| stats[&owner.key].selected == 0);
+    }
+    groups
+}
+
+fn filter_repository_groups<'a>(
+    repositories: impl IntoIterator<Item = &'a Repository>,
+    filters: &Filters,
+) -> [Vec<&'a Repository>; 2] {
+    let (shown, hidden): (Vec<_>, Vec<_>) = repositories
+        .into_iter()
+        .partition(|repo| filters.repository_allowed(repo.id, &repo.full_name));
+    [shown, hidden]
 }
 
 fn compact_tooltip<'a>(
@@ -238,21 +274,21 @@ impl App {
                 tooltip::Position::Top,
             ));
         }
-        controls = controls.push(compact_tooltip(
-            button(
-                svg(svg::Handle::from_memory(
-                    include_bytes!("../../assets/settings.svg").as_slice(),
-                ))
-                .width(14)
-                .height(14),
-            )
-            .padding(6)
-            .on_press(Message::Settings)
-            .style(button::text),
-            "Settings",
-            tooltip::Position::Top,
-        ));
         if !collapsed {
+            controls = controls.push(compact_tooltip(
+                button(
+                    svg(svg::Handle::from_memory(
+                        include_bytes!("../../assets/settings.svg").as_slice(),
+                    ))
+                    .width(14)
+                    .height(14),
+                )
+                .padding(6)
+                .on_press(Message::Settings)
+                .style(button::text),
+                "Settings",
+                tooltip::Position::Top,
+            ));
             let origin = Point::new(
                 self.actual_size.width - OUTER_INSET - FOOTER_INSET - GRIP_SIZE,
                 self.actual_size.height - OUTER_INSET - (FOOTER_HEIGHT - 1.0 + GRIP_SIZE) / 2.0,
@@ -392,13 +428,19 @@ impl App {
                 ("Resume", Message::ActivityEnabled(true))
             } else if has_view {
                 ("Reset view", Message::ResetView)
+            } else if !self.show_all_events {
+                ("Show All", Message::ToggleOlderEvents)
             } else {
                 ("Reset filters", Message::ResetFilters)
             };
             container(
                 column![
                     text(if self.preferences.activity_enabled {
-                        "No activity to show"
+                        if !self.show_all_events && !has_view {
+                            "No activity in the last 24 hours"
+                        } else {
+                            "No activity to show"
+                        }
                     } else {
                         "Paused"
                     })
@@ -534,6 +576,24 @@ impl App {
                 message,
             ));
         }
+        if self.page == Page::Activity {
+            tabs = tabs.push(
+                container(action(
+                    button(
+                        text(if self.show_all_events {
+                            "Hide Older"
+                        } else {
+                            "Show All"
+                        })
+                        .size(11),
+                    )
+                    .padding([4, 6])
+                    .style(button::text),
+                    Message::ToggleOlderEvents,
+                ))
+                .align_right(Length::Fill),
+            );
+        }
         let mut header = column![search, tabs].spacing(4);
         if self.page == Page::Activity
             && let Some(repo) = self
@@ -604,7 +664,6 @@ impl App {
                 .or_default() += 1;
         }
         let mut matching = 0;
-        let mut enabled = 0;
         match self.subscription_tab {
             SubscriptionTab::Repositories => {
                 // Search and disabled-row visibility must not narrow owner-wide state.
@@ -622,20 +681,34 @@ impl App {
                     })
                     .cloned()
                     .collect();
-                for owner in group_repositories(&catalog, &query) {
-                    matching += owner.matching.len();
-                    enabled += owner
-                        .matching
-                        .iter()
-                        .filter(|repo| {
-                            self.preferences
-                                .github
-                                .repository_allowed(repo.id, &repo.full_name)
-                        })
-                        .count();
-                    let stats = &stats[&owner.key];
-                    choices = choices.push(self.owner_tree_row(owner, stats, &kinds, &counts));
+                let mut owner_choices = StableColumn::new();
+                for (label, owners) in
+                    ["Watched", "Unwatched"]
+                        .into_iter()
+                        .zip(filter_owner_groups(
+                            &catalog,
+                            &query,
+                            &stats,
+                            Some(&self.filter_watch_positions),
+                        ))
+                {
+                    if owners.is_empty() {
+                        continue;
+                    }
+                    owner_choices = owner_choices.push(
+                        (0, label.to_owned()),
+                        container(text(label).size(11).color(MUTED)).padding([8, 12]),
+                    );
+                    for owner in owners {
+                        matching += owner.matching.len();
+                        let stats = &stats[&owner.key];
+                        owner_choices = owner_choices.push(
+                            (1, owner.key.clone()),
+                            self.owner_tree_row(owner, stats, &kinds, &counts),
+                        );
+                    }
                 }
+                choices = choices.push(owner_choices);
             }
             SubscriptionTab::Types => {
                 for kind in self.data.event_types() {
@@ -644,7 +717,6 @@ impl App {
                     }
                     matching += 1;
                     let selected = self.preferences.github.kind_enabled(&kind);
-                    enabled += usize::from(selected);
                     let count = self
                         .data
                         .events
@@ -664,7 +736,6 @@ impl App {
                     }
                     matching += 1;
                     let selected = self.preferences.github.actor_enabled(actor.id);
-                    enabled += usize::from(selected);
                     let count = self
                         .data
                         .events
@@ -679,7 +750,6 @@ impl App {
                 }
             }
         }
-        let catalog_matches = self.matching_repositories().count();
         let body: Element<'_, Message> = if matching == 0 {
             container(
                 column![
@@ -697,73 +767,20 @@ impl App {
         } else {
             choices.into()
         };
-        let note = match self.subscription_tab {
-            SubscriptionTab::Repositories => {
-                "Owner check/eye controls are owner-wide, independent of search. Hide changes display only; Unwatch stops app-local collection, preserving display/history—not GitHub's watch setting. Show disabled only reveals rows. Event-type filters affect display only, not API usage."
-            }
-            SubscriptionTab::People => {
-                "People filters affect display only, not API usage or stored activity. Seen actors only; not account-wide subscriptions."
-            }
-            SubscriptionTab::Types => {
-                "Event-type filters affect display only, not API usage or stored activity."
-            }
-        };
-        let save_status = if self.store.is_none() {
-            "Session-only settings; saving is disabled."
-        } else if self.save_warning.is_some() {
-            "Save failed; retrying. Details in App."
-        } else {
-            "Saved automatically"
-        };
-        let mut filter_controls = column![
-            row![
-                text(format!("{enabled}/{matching} shown"))
-                    .size(10)
-                    .color(MUTED)
-                    .width(Length::Fill),
-                self.subscription_actions(),
-            ]
-            .align_y(if self.filter_actions_open {
-                Alignment::Start
-            } else {
-                Alignment::Center
-            })
-            .spacing(4),
-        ]
-        .spacing(8);
-        if self.subscription_tab == SubscriptionTab::Repositories {
-            filter_controls = filter_controls.push(
-                text(format!("{catalog_matches} repository matches, including disabled. To target one repository, search its full name and check this count. Enable/Disable also affects owners whose names match; use an owner query (or clear search) to re-enable a disabled parent."))
-                    .size(10).color(MUTED),
-            );
-        }
-        let toolbar = container(filter_controls).padding([4, 10]);
+        let toolbar = container(self.subscription_actions())
+            .align_right(Length::Fill)
+            .padding([4, 10]);
         let heading = match self.subscription_tab {
             SubscriptionTab::Repositories => "Owner / repository / event type",
             SubscriptionTab::Types => "Event type",
             SubscriptionTab::People => "Person",
         };
         let toolbar = column![toolbar, table_header(heading, self.count_noun())];
-        let note = container(
-            column![
-                text(note).size(10).color(MUTED),
-                text(save_status)
-                    .size(10)
-                    .color(if self.save_warning.is_some() {
-                        ERROR
-                    } else {
-                        MUTED
-                    })
-            ]
-            .spacing(2),
-        )
-        .padding([6, 10]);
         column![
             measured(toolbar, self.surface(), ContentPart::Toolbar),
             scrollable(measured(body, self.surface(), ContentPart::Body))
                 .spacing(0)
                 .height(Length::Fill),
-            measured(note, self.surface(), ContentPart::Note),
         ]
         .height(Length::Fill)
         .into()
@@ -857,16 +874,14 @@ impl App {
         if owner.matching.len() != total {
             description.push_str(&format!(" · {} matches", owner.matching.len()));
         }
-        let mut rows = column![
+        let mut rows = StableColumn::new().push(
+            (0, 0),
             container(
                 column![
                     row![
                         compact_tooltip(
                             display_check(
-                                format!(
-                                    "{} · {selected}/{total} shown · {watched}/{total} watched",
-                                    owner.owner
-                                ),
+                                owner.owner.clone(),
                                 toggle.shown,
                                 display_mixed,
                                 watched > 0,
@@ -900,16 +915,37 @@ impl App {
                     .spacing(6)
                     .align_y(Alignment::Center),
                 ]
-                .spacing(2)
+                .spacing(2),
             )
-            .padding([8, 12])
-        ];
+            .padding([6, 12]),
+        );
         if expanded {
-            for repo in owner.matching {
-                rows = rows.push(self.repository_tree_row(repo, kinds, counts.get(&repo.id)));
+            for (section, (label, repositories)) in ["Shown", "Hidden"]
+                .into_iter()
+                .zip(filter_repository_groups(owner.matching, filters))
+                .enumerate()
+            {
+                if repositories.is_empty() {
+                    continue;
+                }
+                rows = rows.push(
+                    (1, section as u64),
+                    container(text(label).size(10).color(MUTED)).padding(iced::Padding {
+                        top: 6.0,
+                        right: 12.0,
+                        bottom: 2.0,
+                        left: 28.0,
+                    }),
+                );
+                for repo in repositories {
+                    rows = rows.push(
+                        (2, repo.id),
+                        self.repository_tree_row(repo, kinds, counts.get(&repo.id)),
+                    );
+                }
             }
         }
-        rows.push(horizontal(1)).into()
+        rows.push((3, 0), horizontal(1)).into()
     }
 
     fn repository_tree_row(
@@ -1367,14 +1403,10 @@ fn display_check<'a>(
     on_toggle: impl Fn(bool) -> Message + 'a,
 ) -> Element<'a, Message> {
     if !participating {
-        return container(
-            text(format!("— {label}"))
-                .size(12)
-                .color(INK.scale_alpha(0.8)),
-        )
-        .padding([4, 6])
-        .width(Length::Fill)
-        .into();
+        return container(text(label).size(12).color(INK.scale_alpha(0.6)))
+            .padding([4, 6])
+            .width(Length::Fill)
+            .into();
     }
     let control: Element<'a, Message> = compact_tooltip(
         check(label, selected, mixed, on_toggle),
@@ -1382,11 +1414,11 @@ fn display_check<'a>(
         tooltip::Position::Bottom,
     )
     .into();
-    if !watched && (selected || mixed) {
+    if !watched {
         let muted =
             iced::Theme::custom_with_fn("Unwatched display", theme().palette(), |palette| {
                 let mut extended = iced::theme::palette::Extended::generate(palette);
-                extended.background.base.text = extended.background.base.text.scale_alpha(0.8);
+                extended.background.base.text = extended.background.base.text.scale_alpha(0.65);
                 extended
             });
         iced::widget::themer(Some(muted), control).into()
@@ -1403,14 +1435,6 @@ fn display_action(shown: bool, mixed: bool) -> &'static str {
     }
 }
 
-fn watch_action(watched: bool, mixed: bool) -> &'static str {
-    if watched || mixed {
-        "Stop collecting repository activity"
-    } else {
-        "Start collecting repository activity"
-    }
-}
-
 fn watch_control<'a>(
     watched: bool,
     mixed: bool,
@@ -1418,12 +1442,7 @@ fn watch_control<'a>(
     message: Message,
 ) -> Element<'a, Message> {
     if participating {
-        compact_tooltip(
-            eye(watched, mixed, message),
-            watch_action(watched, mixed),
-            tooltip::Position::Bottom,
-        )
-        .into()
+        eye(watched, mixed, message)
     } else {
         compact_tooltip(
             text("Watch off").size(11).color(INK.scale_alpha(0.8)),
@@ -1491,9 +1510,7 @@ mod tests {
         assert_eq!(COLLAPSED_HEIGHT, 44.0);
         for page in [Page::Activity, Page::Subscriptions, Page::Settings] {
             for width in [MIN_WIDTH, 420.0, 840.0] {
-                for (collapsed, settings) in
-                    [(false, false), (true, false), (false, true), (true, true)]
-                {
+                for (collapsed, settings) in [(false, false), (true, false), (false, true)] {
                     let mut app =
                         App::new(gh_ticker::preferences::Preferences::default(), None, None);
                     app.page = page;
@@ -1546,27 +1563,24 @@ mod tests {
                         let footer_body = footer.children().last().unwrap();
                         let controls = footer_body.children().next().unwrap();
                         let buttons: Vec<_> = controls.children().collect();
-                        let settings_index = if collapsed {
-                            buttons.len() - 1
-                        } else {
-                            buttons.len() - 2
-                        };
-                        let settings_bounds = buttons[settings_index].bounds();
-                        assert_eq!(settings_bounds.size(), iced::Size::new(26.0, 26.0));
-                        assert_eq!(
-                            settings_bounds.x + settings_bounds.width,
-                            width
-                                - OUTER_INSET
-                                - FOOTER_INSET
-                                - if collapsed { 0.0 } else { GRIP_SIZE + 5.0 }
-                        );
-                        if settings {
-                            settings_bounds
-                        } else {
-                            let expand = buttons[settings_index - 1].bounds();
+                        if collapsed {
+                            assert_eq!(
+                                buttons.len(),
+                                2,
+                                "only status/drag and Expand; no Settings"
+                            );
+                            let expand = buttons.last().unwrap().bounds();
                             assert!(expand.width >= 16.0 && expand.height > 4.0);
-                            assert_eq!(expand.x + expand.width + 5.0, settings_bounds.x);
+                            assert_eq!(expand.x + expand.width, width - OUTER_INSET - FOOTER_INSET);
                             expand
+                        } else {
+                            let settings_bounds = buttons[buttons.len() - 2].bounds();
+                            assert_eq!(settings_bounds.size(), iced::Size::new(26.0, 26.0));
+                            assert_eq!(
+                                settings_bounds.x + settings_bounds.width,
+                                width - OUTER_INSET - FOOTER_INSET - GRIP_SIZE - 5.0
+                            );
+                            settings_bounds
                         }
                     };
                     assert!(bounds.x >= 0.0 && bounds.y >= 0.0);
@@ -1773,22 +1787,22 @@ mod tests {
     }
 
     #[test]
-    fn icon_help_names_the_next_display_and_collection_actions() {
+    fn icon_help_names_the_next_display_action() {
         assert_eq!(display_action(false, false), "Show activity");
         assert_eq!(display_action(true, false), "Hide activity");
         assert_eq!(display_action(false, true), "Show activity");
-        assert_eq!(
-            watch_action(false, false),
-            "Start collecting repository activity"
-        );
-        assert_eq!(
-            watch_action(true, false),
-            "Stop collecting repository activity"
-        );
-        assert_eq!(
-            watch_action(false, true),
-            "Stop collecting repository activity"
-        );
+    }
+
+    #[test]
+    fn watch_control_does_not_wrap_the_eye_in_a_second_tooltip() {
+        for (watched, mixed) in [(false, false), (true, false), (false, true)] {
+            assert!(
+                watch_control(watched, mixed, true, Message::Debug)
+                    .as_widget()
+                    .tag()
+                    == eye(watched, mixed, Message::Debug).as_widget().tag()
+            );
+        }
     }
 
     #[test]
@@ -1806,6 +1820,289 @@ mod tests {
         // A hidden unwatched sibling must not trap an otherwise mixed eye on.
         assert!(!OwnerToggleState::new(1, 2, 1).watch_on);
         assert!(!OwnerToggleState::new(0, 0, 0).shown);
+    }
+
+    #[test]
+    fn repository_watch_edits_keep_expanded_owner_controls_in_place_until_collapse() {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        #[derive(Default)]
+        struct Bounds(Vec<iced::Rectangle>);
+        impl Operation for Bounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&Id>,
+                bounds: iced::Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                self.0.push(bounds);
+            }
+        }
+        fn bounds(app: &App) -> Vec<iced::Rectangle> {
+            let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+            let mut view = app.subscription_filters();
+            let mut tree = Tree::new(&view);
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(700.0, 700.0)),
+            );
+            let mut bounds = Bounds::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
+            bounds.0
+        }
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        app.page = super::super::Page::Subscriptions;
+        app.subscription_tab = SubscriptionTab::Repositories;
+        app.subscription_query.clear();
+        app.data.events.clear();
+        app.data.repositories = ["Alpha/a", "Beta/b"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| Repository {
+                id: id as u64 + 1,
+                full_name: name.into(),
+            })
+            .collect();
+        app.preferences.expanded_owners = ["alpha".to_owned()].into_iter().collect();
+        app.preferences.github.set_repository_watched(1, true);
+        app.preferences.github.set_repository_watched(2, false);
+        let before = bounds(&app);
+        for watched in [false, true, false] {
+            let _ = app.update(Message::RepositoryWatch(1, watched));
+            assert_eq!(
+                app.preferences.github.repository_watched(1, "Alpha/a"),
+                watched
+            );
+            assert_eq!(bounds(&app), before, "watch edits must not move controls");
+        }
+        assert_eq!(app.filter_watch_positions.get("alpha"), Some(&true));
+        let stats = owner_stats(
+            &app.data.repositories,
+            &app.preferences.github,
+            &BTreeMap::new(),
+        );
+        let [watched, _] = filter_owner_groups(
+            &app.data.repositories,
+            "",
+            &stats,
+            Some(&app.filter_watch_positions),
+        );
+        assert_eq!(watched[0].key, "alpha");
+        let _ = app.update(Message::ExpandOwner("alpha".into()));
+        assert!(app.filter_watch_positions.is_empty());
+        let [watched, _] = filter_owner_groups(
+            &app.data.repositories,
+            "",
+            &stats,
+            Some(&app.filter_watch_positions),
+        );
+        assert!(watched.is_empty(), "collapse applies the new grouping");
+        let _ = app.update(Message::ExpandOwner("alpha".into()));
+        let before = bounds(&app);
+        let _ = app.update(Message::RepositoryWatch(1, true));
+        assert_eq!(
+            bounds(&app),
+            before,
+            "watching from the Unwatched section is stable too"
+        );
+        assert_eq!(app.filter_watch_positions.get("alpha"), Some(&false));
+        let _ = app.select_page(super::super::Page::Activity);
+        assert!(
+            app.filter_watch_positions.is_empty(),
+            "reopening Filters regroups live state"
+        );
+    }
+
+    #[test]
+    fn filter_reordering_keeps_keyboard_focus_on_the_same_owner_or_repository() {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        struct Focus {
+            target: Option<usize>,
+            index: usize,
+            focused: Option<usize>,
+        }
+        impl Operation for Focus {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: iced::Rectangle, state: &mut dyn Focusable) {
+                if let Some(target) = self.target {
+                    if target == self.index {
+                        state.focus();
+                    } else {
+                        state.unfocus();
+                    }
+                }
+                if state.is_focused() {
+                    self.focused = Some(self.index);
+                }
+                self.index += 1;
+            }
+        }
+        for child in [false, true] {
+            let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+            app.subscription_tab = SubscriptionTab::Repositories;
+            app.subscription_query.clear();
+            app.preferences.expanded_owners.clear();
+            app.preferences.expanded_repositories.clear();
+            app.data.events.clear();
+            app.data.repositories = if child {
+                ["Alpha/a", "Alpha/b"]
+            } else {
+                ["Alpha/a", "Beta/b"]
+            }
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| Repository {
+                id: id as u64 + 1,
+                full_name: name.into(),
+            })
+            .collect();
+            for id in [1, 2] {
+                app.preferences.github.set_repository_watched(id, true);
+            }
+            if child {
+                app.preferences.expanded_owners.insert("alpha".into());
+            }
+            let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(700.0, 700.0));
+            let target = if child { 4 } else { 3 }; // First repo check or first owner eye.
+            let mut tree;
+            {
+                let mut element = app.subscription_filters();
+                tree = Tree::new(&element);
+                let node = element
+                    .as_widget_mut()
+                    .layout(&mut tree, &renderer, &limits);
+                let mut focus = Focus {
+                    target: Some(target),
+                    index: 0,
+                    focused: None,
+                };
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut focus,
+                );
+                assert_eq!(focus.focused, Some(target));
+            }
+            if child {
+                app.preferences.github.set_repository(1, false);
+            } else {
+                app.preferences.github.set_repository_watched(1, false);
+            }
+            let mut element = app.subscription_filters();
+            tree.diff(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut focus = Focus {
+                target: None,
+                index: 0,
+                focused: None,
+            };
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+            assert_eq!(
+                focus.focused,
+                Some(if child { 7 } else { 6 }),
+                "focus must move with the original row, not remain at its old index"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_sections_keep_watched_children_under_their_owner_and_checked_rows_first() {
+        let repositories: Vec<_> = [
+            "Zulu/one",
+            "Alpha/shown-unwatched",
+            "Alpha/hidden-watched",
+            "Beta/one",
+            "Hidden/one",
+            "Disabled/one",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, name)| Repository {
+            id: id as u64 + 1,
+            full_name: name.into(),
+        })
+        .collect();
+        let mut filters = Filters::default();
+        filters.set_owner_watched("alpha", false);
+        filters.set_repository(3, false);
+        filters.set_repository_watched(3, true);
+        filters.set_repository_watched(4, false);
+        filters.set_repository(5, false);
+        filters.set_repository_watched(5, true);
+        filters.set_repository_participating(6, false);
+        let stats = owner_stats(&repositories, &filters, &BTreeMap::new());
+        let [watched, unwatched] = filter_owner_groups(&repositories, "", &stats, None);
+        assert_eq!(
+            watched.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+            ["alpha", "zulu", "hidden"]
+        );
+        assert_eq!(
+            unwatched.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+            ["beta", "disabled"]
+        );
+        assert!(!filters.owner_watched("alpha"));
+        let alpha = &watched[0];
+        let [shown, hidden] = filter_repository_groups(alpha.matching.iter().copied(), &filters);
+        assert_eq!(shown.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(hidden.iter().map(|r| r.id).collect::<Vec<_>>(), [3]);
+        assert!(!filters.repository_watched(shown[0].id, &shown[0].full_name));
+        assert!(filters.repository_watched(hidden[0].id, &hidden[0].full_name));
+        // Every repository occurs once, inside its original owner.
+        let mut ids = watched
+            .iter()
+            .chain(&unwatched)
+            .flat_map(|owner| {
+                owner.matching.iter().map(|repo| {
+                    assert_eq!(repo.owner().to_ascii_lowercase(), owner.key);
+                    repo.id
+                })
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        // A search matching only the unwatched child must not move the owner down.
+        let [watched, unwatched] =
+            filter_owner_groups(&repositories, "shown-unwatched", &stats, None);
+        assert!(unwatched.is_empty());
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].key, "alpha");
+        assert_eq!(watched[0].matching[0].id, 2);
+        assert_eq!(watched[0].repositories.len(), 2);
+        // Hiding disabled rows changes visibility, not the grouping basis.
+        let visible = repositories
+            .iter()
+            .filter(|r| filters.repository_participating(r.id, &r.full_name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let [watched, unwatched] = filter_owner_groups(&visible, "", &stats, None);
+        assert_eq!(
+            watched.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+            ["alpha", "zulu", "hidden"]
+        );
+        assert_eq!(
+            unwatched.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+            ["beta"]
+        );
+        let [watched, unwatched] = filter_owner_groups(&repositories, "no-match", &stats, None);
+        assert!(watched.is_empty() && unwatched.is_empty());
     }
 
     #[test]
@@ -2089,6 +2386,90 @@ mod tests {
         let id = app.data.repositories[0].id;
         let _ = app.update(Message::DismissDiscovery(id));
         assert_eq!(header_height(&app, 400.0), base);
+    }
+
+    #[test]
+    fn age_toggle_is_right_aligned_below_search_and_clickable_in_both_states() {
+        use iced::advanced::{
+            Layout, Shell, layout,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        #[derive(Default)]
+        struct Bounds(Vec<iced::Rectangle>);
+        impl Operation for Bounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&Id>,
+                bounds: iced::Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                self.0.push(bounds);
+            }
+        }
+        for width in [gh_ticker::window_layout::MIN_WIDTH, 420.0, 840.0] {
+            for show_all in [false, true] {
+                let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+                app.show_all_events = show_all;
+                let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+                let mut element = app.context_header();
+                let mut tree = Tree::new(&element);
+                let size = iced::Size::new(width, 2000.0);
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, size),
+                );
+                let mut bounds = Bounds::default();
+                element.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &mut bounds,
+                );
+                let search = bounds.0.first().unwrap();
+                let toggle = bounds.0.last().unwrap();
+                assert!(toggle.y >= search.y + search.height);
+                assert_eq!(toggle.x + toggle.width, width - 10.0);
+                assert!(toggle.width > 30.0 && toggle.height > 10.0);
+                for (point, hit) in [
+                    (toggle.center(), true),
+                    (Point::new(toggle.x + 1.0, toggle.y + 1.0), true),
+                    (
+                        Point::new(
+                            toggle.x + toggle.width - 1.0,
+                            toggle.y + toggle.height - 1.0,
+                        ),
+                        true,
+                    ),
+                    (Point::new(toggle.x - 2.0, toggle.center().y), false),
+                ] {
+                    let mut messages = Vec::new();
+                    for event in [
+                        mouse::Event::ButtonPressed(mouse::Button::Left),
+                        mouse::Event::ButtonReleased(mouse::Button::Left),
+                    ] {
+                        element.as_widget_mut().update(
+                            &mut tree,
+                            &iced::Event::Mouse(event),
+                            Layout::new(&node),
+                            mouse::Cursor::Available(point),
+                            &renderer,
+                            &mut iced::advanced::clipboard::Null,
+                            &mut Shell::new(&mut messages),
+                            &iced::Rectangle::with_size(size),
+                        );
+                    }
+                    if hit {
+                        assert!(matches!(messages.as_slice(), [Message::ToggleOlderEvents]));
+                    } else {
+                        assert!(messages.is_empty(), "blank space is not a toggle target");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

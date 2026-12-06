@@ -263,6 +263,12 @@ fn repository_451_blocks_all_resources_and_events_until_refresh() {
     let r = h.next().unwrap();
     h.finish(r, response(451, json!({}), &[]));
     assert_eq!(h.state.blocked_repositories().len(), 1);
+    assert!(
+        h.state
+            .polling_diagnostics(h.clock())
+            .join("\n")
+            .contains("suspended streams: 7")
+    );
     h.second = 1000;
     assert!(h.next().is_none());
     h.state.refresh();

@@ -1,6 +1,32 @@
 # Native windows and event-delivery verification
 
-## Current direct-resource verification: passed
+## Activity age window (gh-ticker-7rs.30)
+
+Offline gates: **570 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Activity defaults to the last 24 hours; a small right-aligned Show All / Hide Older text button beneath the filter input toggles only the age limit. Existing search/display filters still apply; storage, collection, arrivals and saved preferences are unchanged. Session-only (restart restores 24h). Ordering timestamp is authoritative for legacy events and resource observations; boundary inclusive, unknown age not assumed old.
+
+Deterministic tests cover exact 24h, one millisecond older, timezone equivalence, future/unknown timestamp policy, default recent-only feed, both toggle directions, search retention, and unchanged data/preferences/collection epoch/arrival state. Startup navigation regression explicitly proves the recent-only default before opting into timeless fixtures. Actual production-widget CPU layout/pointer tests cover both button states at 320/420/840px: below-search placement, right alignment, center/padded-edge activation, and no activation from adjacent blank space. Independent review found no functional defect; requested pointer coverage was added. No new native visual/hover capture, API or audio run.
+
+## Compact filters and transient collapsed bar (gh-ticker-7rs.28 / .29)
+
+Offline gates: **564 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Filter labels are 12px; unwatched names dim independently of their display check. Expanded owners retain their current watch section during eye edits, regrouping on collapse or reopening Filters. Actual-widget geometry regression compares all focusable control rectangles across repeated repository watch toggles in both directions; controls stay in place without a speculative minimum-height spacer.
+
+Collapsed chrome keeps Expand and optional Error/waiting status, without Settings. Event text/native-title suffix only comes from exact genuinely new accepted live observation IDs, for ten seconds; another eligible new arrival restarts the deadline. Expiry leaves no historical fallback. Deterministic tests cover 9.999s/10s boundaries, replacement, pause, hidden notices, old loaded rows, independent reveal pruning, and new activity while an older archive page is selected. Production resource fixture asserts silent boot baseline, exact new notice ID, and no timer restart from 304 or supplementary old Events. Updated actual-widget pointer tests cover collapsed Expand and retained expanded Settings at three widths/on every inline page. Independent review identified a history-page dependency in the first implementation; selection/resolution now use the live feed with display filters, covered by the older-page regression.
+
+No fresh native visual/hover capture, API or audio run was performed. Earlier screenshots below predate these changes.
+
+## Filter usability refinement (gh-ticker-7rs.26 / .27)
+
+Offline gates passed: **562 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Coverage includes a single Watch/Don't watch eye tooltip, 50% unchecked check-icon opacity, watched-first owner grouping even when only a child is watched, checked-first child sections, full-catalog state during search/disabled visibility, and actual-widget-tree focus preservation when rows move between sections. Owner labels contain only names; activity counts remain in the separate column. Top explanatory prose and footer/help text are removed. Existing owner/repository expansion and filter action semantics are retained.
+
+Independent review found positional focus transfer in the first grouping implementation. Fixed with identity-preserving row reconciliation (canonical owner keys and stable repository IDs); actual view-diff regression passes. The helper also ignores void children to match Iced Column behavior, with regression coverage. No fresh native visual/hover capture or live API/audio run was performed. Whether checkmarks should change from display selection to participation enable/disable remains a user clarification, not an implemented behavior change.
+
+## Debug usability refinement (gh-ticker-7rs.24)
+
+Offline gates passed: **550 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. New coverage checks menu-to-Debug reuse without changing the active page, dispatch counting versus blocked/idle calls, Clear log/Refresh preserving totals, read-only metadata diagnostics, all seven streams counted as suspended after repository HTTP 451, and stable 64px in-flight layout for idle/long endpoints at minimum/default Debug widths. Independent review identified the parent-suspension count omission; it was corrected with regression coverage.
+
+No native GUI, live API or audio was launched for this refinement. The prior Debug capture was inspected as the incumbent reference; the new layout has not been visually captured. Native and release evidence below applies to the prior resource implementation, not this UI change.
+
+## Prior direct-resource verification: passed
 
 Final frozen-source gates passed: **544 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Release build, macOS bundle packaging, the full **ten-run guarded native fixture suite (82 capture checks)** and isolated release-bundle **LaunchServices `--mock` smoke** also passed. Regression coverage includes duplicate branch inventories rejected before the durable retry queue, conditional-response pagination metadata, clock-rollback quiet rebaselines with a retained checkpoint high-water mark, and release publication/draft eligibility. The latter two contracts have offline regression proof; native fixture success does not independently exercise those edge cases.
 

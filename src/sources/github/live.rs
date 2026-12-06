@@ -458,6 +458,48 @@ impl LiveState {
             .collect()
     }
 
+    /// Read-only request metadata. Does not schedule work or expose ETag values.
+    pub fn inflight_endpoint(&self) -> Option<&str> {
+        self.pending
+            .as_ref()
+            .map(|request| request.endpoint.as_str())
+    }
+
+    pub fn polling_diagnostics(&self, now: Clock) -> Vec<String> {
+        let remaining = self
+            .rate_remaining
+            .map_or_else(|| "unknown".into(), |n| n.to_string());
+        let reset = self
+            .rate_reset
+            .map_or_else(|| "unknown".into(), |n| n.to_string());
+        vec![
+            format!(
+                "Global dispatch gate: {} ms · GitHub budget remaining: {remaining}",
+                self.permitted_at
+                    .saturating_duration_since(now.monotonic)
+                    .as_millis()
+            ),
+            format!(
+                "Budget reset (Unix seconds): {reset} · server and stream intervals may delay requests further"
+            ),
+            format!(
+                "Resource streams: {} · watched: {} · suspended streams: {}",
+                self.resource_jobs.len(),
+                self.resource_jobs.iter().filter(|job| job.watched).count(),
+                self.resource_jobs
+                    .iter()
+                    .filter(|job| {
+                        job.blocked
+                            || self
+                                .polls
+                                .get(&job.scope.repository_id)
+                                .is_some_and(|poll| poll.blocked.is_some())
+                    })
+                    .count()
+            ),
+        ]
+    }
+
     pub fn debug_summary(&self, now: Clock) -> String {
         let inflight = self.pending.as_ref().map_or_else(
             || "none".to_owned(),

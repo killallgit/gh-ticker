@@ -45,6 +45,8 @@ pub fn run_gallery() -> iced::Result {
 mod event_icon;
 #[path = "app/settings_search.rs"]
 mod settings_search;
+#[path = "app/stable_column.rs"]
+mod stable_column;
 #[path = "app/subscription_control.rs"]
 mod subscription_control;
 #[path = "app/view.rs"]
@@ -92,6 +94,7 @@ struct PendingReply {
 pub struct App {
     data: Feed,
     query: String,
+    show_all_events: bool,
     grouping: Grouping,
     drill: Drilldown,
     preferences: Preferences,
@@ -99,6 +102,7 @@ pub struct App {
     window: Option<window::Id>,
     debug_window: Option<window::Id>,
     debug_log: VecDeque<String>,
+    request_counts: debug::RequestCounts,
     refresh_due: Option<Instant>,
     sound_warning: Option<String>,
     sound_picking: bool,
@@ -115,7 +119,9 @@ pub struct App {
     settings_match_count: Option<usize>,
     show_disabled: bool,
     filter_actions_open: bool,
+    filter_watch_positions: std::collections::BTreeMap<String, bool>,
     arrivals: std::collections::BTreeMap<String, Instant>,
+    collapsed_notice: Option<(String, Instant)>,
     tray: Option<Tray>,
     #[cfg(test)]
     tray_action: Option<Action>,
@@ -184,6 +190,7 @@ impl std::fmt::Display for FilterAction {
 #[derive(Debug, Clone)]
 pub enum Message {
     Filter(String),
+    ToggleOlderEvents,
     SettingsQuery(String),
     SettingsSearchMeasured(settings_search::Measurement),
     // Retained archive navigation protocol for the iceboxed history UX and harness.
@@ -292,6 +299,7 @@ impl App {
             window: None,
             debug_window: None,
             debug_log: VecDeque::new(),
+            request_counts: debug::RequestCounts::default(),
             refresh_due: None,
             sound_warning: None,
             sound_picking: false,
@@ -307,10 +315,13 @@ impl App {
                 .subscriptions
                 .query(preferences.subscriptions.tab)
                 .to_owned(),
+            show_all_events: false,
             settings_query: String::new(),
             settings_match_count: None,
             filter_actions_open: false,
+            filter_watch_positions: Default::default(),
             arrivals: Default::default(),
+            collapsed_notice: None,
             tray: None,
             #[cfg(test)]
             tray_action: None,
@@ -410,7 +421,12 @@ impl App {
         if self.debug_window == Some(id) {
             "GH Ticker — Debug"
         } else if self.preferences.collapsed {
-            return format!("GH Ticker — {}", self.collapsed_event_label());
+            let label = self.collapsed_event_label();
+            return if label.is_empty() {
+                "GH Ticker".into()
+            } else {
+                format!("GH Ticker — {label}")
+            };
         } else {
             "GH Ticker"
         }
@@ -439,7 +455,31 @@ impl App {
         }
     }
 
+    // Regroup after editing, never move an expanded parent's repository controls
+    // out from under the pointer when its last watched child is switched off.
+    fn pin_filter_owner(&mut self, id: u64) {
+        if self.page != Page::Subscriptions {
+            return;
+        }
+        let Some(repo) = self.data.repositories.iter().find(|repo| repo.id == id) else {
+            return;
+        };
+        let owner = repo.owner().to_ascii_lowercase();
+        if !self.preferences.expanded_owners.contains(&owner) {
+            return;
+        }
+        let watched = self.data.repositories.iter().any(|repo| {
+            repo.owner().eq_ignore_ascii_case(&owner)
+                && self
+                    .preferences
+                    .github
+                    .repository_watched(repo.id, &repo.full_name)
+        });
+        self.filter_watch_positions.entry(owner).or_insert(watched);
+    }
+
     fn select_page(&mut self, page: Page) -> Task<Message> {
+        self.filter_watch_positions.clear();
         self.filter_actions_open = false;
         self.page = page;
         self.preferences.collapsed = false;
@@ -669,6 +709,7 @@ impl App {
     }
 
     fn restore_events(&mut self) {
+        self.collapsed_notice = None;
         self.arrivals.clear();
         self.history = None;
         self.history_warning = None;
@@ -765,6 +806,7 @@ impl App {
     }
 
     fn cancel_github(&mut self) {
+        self.collapsed_notice = None;
         if let Some(handle) = self.github_task.take() {
             handle.abort();
         }
@@ -792,6 +834,7 @@ impl App {
         ) else {
             return Task::none();
         };
+        self.request_counts.record(&request);
         self.log_debug(format!(
             "GET {} · {}",
             request.endpoint,
@@ -824,32 +867,47 @@ impl App {
         self.visible_events_at(Instant::now())
     }
 
+    fn within_last_day(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .map_or(true, |at| at >= now - chrono::Duration::hours(24))
+    }
+
     fn visible_events_at(&self, now: Instant) -> Vec<&Entry> {
-        if !self.preferences.activity_enabled {
-            return Vec::new();
-        }
-        self.display_feed()
-            .visible_in_catalog(
-                &self.preferences.github,
-                &self.query,
-                &self.data.repositories,
-            )
+        let wall = chrono::Utc::now();
+        self.filtered_events_from(self.display_feed())
             .into_iter()
             .filter(|item| {
-                !self.catalog_ready
-                    || self
-                        .data
-                        .repositories
-                        .iter()
-                        .any(|repo| repo.id == item.event.repository_id())
+                self.show_all_events || Self::within_last_day(item.event.sort_at(), wall)
             })
-            .filter(|item| self.drill.matches_activity(&item.event))
             .filter(|item| {
                 self.arrivals
                     .get(item.event.id())
                     .is_none_or(|start| *start <= now)
             })
             .collect()
+    }
+
+    // Display eligibility without the expanded feed's staggered reveal clock.
+    fn filtered_events_from<'a>(&self, feed: &'a Feed) -> Vec<&'a Entry> {
+        if !self.preferences.activity_enabled {
+            return Vec::new();
+        }
+        feed.visible_in_catalog(
+            &self.preferences.github,
+            &self.query,
+            &self.data.repositories,
+        )
+        .into_iter()
+        .filter(|item| {
+            !self.catalog_ready
+                || self
+                    .data
+                    .repositories
+                    .iter()
+                    .any(|repo| repo.id == item.event.repository_id())
+        })
+        .filter(|item| self.drill.matches_activity(&item.event))
+        .collect()
     }
 
     // Persistent visibility only: search, drill and grouping never select the queue.
@@ -869,6 +927,13 @@ impl App {
     }
 
     fn prune_arrivals(&mut self, now: Instant) {
+        if self
+            .collapsed_notice
+            .as_ref()
+            .is_some_and(|(_, expires)| now >= *expires)
+        {
+            self.collapsed_notice = None;
+        }
         let ids: std::collections::BTreeSet<_> = self
             .arrival_candidates()
             .iter()
@@ -903,6 +968,18 @@ impl App {
         now: Instant,
     ) {
         self.prune_arrivals(now);
+        // Only exact accepted new IDs can populate the collapsed bar. History,
+        // baseline snapshots and the expanded feed's reveal schedule cannot.
+        if self.preferences.live_github && self.preferences.activity_enabled {
+            let newest = self
+                .filtered_events_from(&self.data)
+                .into_iter()
+                .find(|entry| ids.contains(entry.event.id()))
+                .map(|entry| entry.event.id().to_owned());
+            if let Some(id) = newest {
+                self.collapsed_notice = Some((id, now + Duration::from_secs(10)));
+            }
+        }
         // Started rows stay fixed; merge pending responses in reverse feed order,
         // including the feed's stable source-time/ID tie-break.
         let first_pending = self
@@ -1045,6 +1122,7 @@ impl App {
             });
             self.history = None;
             self.arrivals.clear();
+            self.collapsed_notice = None;
             self.stop_sounds();
             for pending in &mut self.pending_resources {
                 pending.canceled |= Some(pending.snapshot.scope.account_id) != account;
@@ -1101,18 +1179,24 @@ impl App {
     }
 
     fn collapsed_event_label(&self) -> String {
-        if !self.preferences.activity_enabled {
-            return "Paused".into();
+        self.collapsed_event_label_at(Instant::now())
+    }
+
+    fn collapsed_event_label_at(&self, now: Instant) -> String {
+        if !self.preferences.live_github {
+            return String::new();
         }
-        let label = self.visible_events().first().map_or_else(
-            || "No activity to show".to_owned(),
-            |entry| entry.event.title(),
-        );
-        if self.preferences.live_github {
-            label
-        } else {
-            format!("Offline mocks · {label}")
+        let Some((id, expires)) = &self.collapsed_notice else {
+            return String::new();
+        };
+        if now >= *expires {
+            return String::new();
         }
+        self.filtered_events_from(&self.data)
+            .into_iter()
+            .find(|entry| entry.event.id() == id)
+            .map(|entry| entry.event.title())
+            .unwrap_or_default()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1355,6 +1439,7 @@ impl App {
         match action {
             Action::Show => self.select_page(Page::Activity),
             Action::Settings => self.update(Message::Settings),
+            Action::Debug => self.update(Message::Debug),
             Action::ResetPosition => self.update(Message::ResetPosition),
             Action::Quit => self.update(Message::Quit),
         }
@@ -1575,6 +1660,9 @@ impl App {
                     );
                 }
             }
+            Message::ToggleOlderEvents => {
+                self.show_all_events = !self.show_all_events;
+            }
             Message::Filter(query) => {
                 self.query = query;
                 self.capture_view();
@@ -1773,6 +1861,7 @@ impl App {
                 }
             }
             Message::RepositoryWatch(id, watched) => {
+                self.pin_filter_owner(id);
                 if self.data.repositories.iter().any(|repo| {
                     repo.id == id
                         && self
@@ -1785,6 +1874,14 @@ impl App {
                 self.collection_preferences_changed();
             }
             Message::OwnerWatch(owner, watched) => {
+                if let Some(repo) = self
+                    .data
+                    .repositories
+                    .iter()
+                    .find(|repo| repo.owner().eq_ignore_ascii_case(&owner))
+                {
+                    self.pin_filter_owner(repo.id);
+                }
                 if self.preferences.github.owner_participating(&owner) {
                     self.preferences.github.set_owner_watched(&owner, watched);
                     for repo in &self.data.repositories {
@@ -1818,6 +1915,7 @@ impl App {
             Message::ShowDisabled(show) => self.show_disabled = show,
             Message::ExpandOwner(owner) => {
                 let key = owner.to_ascii_lowercase();
+                self.filter_watch_positions.remove(&key);
                 if !self.preferences.expanded_owners.remove(&key) {
                     self.preferences.expanded_owners.insert(key);
                 }
@@ -2036,14 +2134,17 @@ mod tests {
     use gh_ticker::window_layout::HEIGHT;
 
     fn app() -> App {
-        App::new(
+        let mut app = App::new(
             Preferences {
                 live_github: false,
                 ..Default::default()
             },
             None,
             None,
-        )
+        );
+        // Timeless bundled fixtures: unrelated tests opt into the full feed.
+        app.show_all_events = true;
+        app
     }
 
     fn test_archive(name: &str) -> (std::path::PathBuf, Arc<Mutex<EventArchive>>) {
@@ -2065,6 +2166,7 @@ mod tests {
         preferences.sounds.enabled = true;
         preferences.sounds.global = Some("resource.wav".into());
         let mut app = App::new(preferences, None, None);
+        app.show_all_events = true;
         app.event_archive = Some(archive);
         for (index, body) in [
             serde_json::json!({"id":101,"login":"sample-alex"}),
@@ -2189,6 +2291,10 @@ mod tests {
         let _ = native_reply(&mut app, first, 200, native_body(ResourceKind::Branches));
         assert!(app.pending_resources.is_empty());
         assert_eq!(archive_count(&path, "resource_committed_snapshots"), 1);
+        assert!(
+            app.collapsed_notice.is_none(),
+            "boot baseline must not populate the collapsed bar"
+        );
         assert!(app.arrivals.is_empty());
         assert!(!app.sound_playing);
         second = 65;
@@ -2224,6 +2330,9 @@ mod tests {
         let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(id, stored["id"].as_str().unwrap());
         assert_eq!(app.arrivals.keys().collect::<Vec<_>>(), vec![&id]);
+        let notice = app.collapsed_notice.clone();
+        assert_eq!(notice.as_ref().unwrap().0, id);
+        assert_eq!(app.collapsed_event_label(), observed.event.title());
         assert!(app.sound_playing);
         assert!(
             app.visible_events()
@@ -2238,6 +2347,10 @@ mod tests {
             let request = next_branch(&mut app, &mut second);
             let _ = native_reply(&mut app, request, 304, Vec::new());
             assert_eq!(archive_count(&path, "resource_observation_history"), before);
+            assert_eq!(
+                app.collapsed_notice, notice,
+                "304 must not restart the notice timer"
+            );
             assert!(app.arrivals.is_empty());
             assert!(!app.sound_playing);
         }
@@ -2253,6 +2366,10 @@ mod tests {
             serde_json::to_vec(&old_events).unwrap(),
         );
         assert_eq!(quiet.units(), 0);
+        assert_eq!(
+            app.collapsed_notice, notice,
+            "supplementary old Events cannot restart notice"
+        );
         assert!(app.arrivals.is_empty());
         assert!(!app.sound_playing);
         assert_eq!(archive_count(&path, "resource_observation_history"), before);
@@ -3833,29 +3950,102 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_bar_names_the_latest_visible_event_and_keeps_honest_fallbacks() {
+    fn collapsed_bar_only_notices_new_activity_for_ten_seconds_without_history_fallback() {
         let mut app = app();
-        let newest = app.visible_events()[0].event.title();
         app.preferences.collapsed = true;
-        assert_eq!(
-            app.collapsed_event_label(),
-            format!("Offline mocks · {newest}")
+        assert!(
+            app.collapsed_event_label().is_empty(),
+            "loaded mocks are not arrivals"
         );
-        assert_eq!(
-            app.title(window::Id::unique()),
-            format!("GH Ticker — Offline mocks · {newest}")
-        );
+        assert_eq!(app.title(window::Id::unique()), "GH Ticker");
         app.preferences.live_github = true;
-        assert_eq!(app.collapsed_event_label(), newest);
-        let repo = app.visible_events()[0].event.repository_id();
-        app.preferences.github.set_repository(repo, false);
-        let next = app.visible_events()[0].event.title();
-        assert_ne!(next, newest);
-        assert_eq!(app.collapsed_event_label(), next);
+        app.data = Feed::default();
+        app.data.ingest(
+            (0..3)
+                .map(|i| arrival_test_event(i, if i == 0 { 2 } else { 1 }))
+                .collect(),
+            EventOrigin::Live,
+        );
+        assert!(
+            app.collapsed_event_label().is_empty(),
+            "loaded history is not arrival evidence"
+        );
+        // An older selected history page must neither supply nor hide new notices.
+        let mut older = Feed::default();
+        older.ingest(vec![arrival_test_event(0, 2)], EventOrigin::Live);
+        app.history = Some(History {
+            feed: older,
+            before: Some(MixedHistoryCursor {
+                sort_at: "2026-01-01T00:00:00Z".into(),
+                stable_key: "event:event-0".into(),
+            }),
+            next: None,
+            previous: Vec::new(),
+        });
+        let now = Instant::now();
+        app.animate_resource_arrivals_at(
+            &["event-0".to_owned(), "event-1".to_owned()]
+                .into_iter()
+                .collect(),
+            now,
+        );
+        assert_eq!(
+            app.collapsed_notice.as_ref().unwrap().0,
+            "event-1",
+            "only exact new IDs, not newer history"
+        );
+        let expected = app
+            .data
+            .events
+            .iter()
+            .find(|e| e.event.id() == "event-1")
+            .unwrap()
+            .event
+            .title();
+        app.prune_arrivals(now + Duration::from_secs(2));
+        assert_eq!(
+            app.collapsed_event_label_at(now + Duration::from_millis(9999)),
+            expected
+        );
+        assert!(
+            app.collapsed_event_label_at(now + Duration::from_secs(10))
+                .is_empty()
+        );
+        app.animate_resource_arrivals_at(
+            &["event-2".to_owned()].into_iter().collect(),
+            now + Duration::from_secs(5),
+        );
+        assert_eq!(app.collapsed_notice.as_ref().unwrap().0, "event-2");
+        app.prune_arrivals(now + Duration::from_secs(11));
+        assert!(
+            !app.collapsed_event_label_at(now + Duration::from_secs(14))
+                .is_empty(),
+            "new arrival resets deadline independently of reveal pruning"
+        );
         app.query = "no-such-event-title-or-person".into();
-        assert_eq!(app.collapsed_event_label(), "No activity to show");
-        app.preferences.activity_enabled = false;
-        assert_eq!(app.collapsed_event_label(), "Paused");
+        assert!(
+            app.collapsed_event_label_at(now + Duration::from_secs(14))
+                .is_empty()
+        );
+        app.query.clear();
+        app.preferences.github.set_repository(1, false);
+        assert!(
+            app.collapsed_event_label_at(now + Duration::from_secs(14))
+                .is_empty(),
+            "hidden notice never substitutes an older row"
+        );
+        app.preferences.github.set_repository(1, true);
+        assert!(
+            app.collapsed_event_label_at(now + Duration::from_secs(15))
+                .is_empty()
+        );
+        app.prune_arrivals(now + Duration::from_secs(15));
+        assert!(app.collapsed_notice.is_none());
+        assert_eq!(app.title(window::Id::unique()), "GH Ticker");
+        app.animate_resource_arrivals_at(&["event-2".to_owned()].into_iter().collect(), now);
+        let _ = app.update(Message::ActivityEnabled(false));
+        assert!(app.collapsed_notice.is_none());
+        assert!(app.collapsed_event_label_at(now).is_empty());
     }
 
     #[test]
@@ -4459,6 +4649,7 @@ mod tests {
             Some(archive.clone()),
         );
         app.preferences.activity_enabled = true;
+        app.show_all_events = true; // Catalog filtering is independent of the age window.
         assert_eq!(app.visible_events().len(), 100);
         app.catalog_ready = true;
         app.data.set_repositories(Vec::new());
@@ -4778,6 +4969,77 @@ mod tests {
     }
 
     #[test]
+    fn activity_age_window_is_inclusive_and_timezone_aware() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+            .unwrap()
+            .to_utc();
+        assert!(App::within_last_day("2026-12-05T10:00:00Z", now));
+        assert!(App::within_last_day("2026-12-05T12:00:00+02:00", now));
+        assert!(!App::within_last_day("2026-12-05T09:59:59.999Z", now));
+        assert!(App::within_last_day("2026-12-07T10:00:00Z", now));
+        assert!(
+            App::within_last_day("unknown", now),
+            "unknown age is not proof of old activity"
+        );
+    }
+
+    #[test]
+    fn default_feed_hides_old_activity_and_toggle_only_changes_display() {
+        let mut app = App::new(
+            Preferences {
+                live_github: false,
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert!(!app.show_all_events);
+        app.data = Feed::default();
+        let now = chrono::Utc::now();
+        let mut rows = history_events(2);
+        rows[0]["created_at"] = serde_json::json!((now - chrono::Duration::hours(1)).to_rfc3339());
+        rows[1]["created_at"] = serde_json::json!((now - chrono::Duration::hours(25)).to_rfc3339());
+        app.data.ingest(
+            rows.into_iter()
+                .map(|row| gh_ticker::sources::github::FeedEvent::from_value(row).unwrap())
+                .collect(),
+            EventOrigin::Live,
+        );
+        assert_eq!(
+            app.visible_events()
+                .iter()
+                .map(|e| e.event.id())
+                .collect::<Vec<_>>(),
+            ["0000"]
+        );
+        let preferences = app.preferences.clone();
+        let counts = (app.data.events.len(), app.github_epoch, app.arrivals.len());
+        let _ = app.update(Message::ToggleOlderEvents);
+        assert!(app.show_all_events);
+        assert_eq!(app.visible_events().len(), 2);
+        let _ = app.update(Message::Filter("no matches".into()));
+        assert!(
+            app.visible_events().is_empty(),
+            "Show All does not bypass search"
+        );
+        let _ = app.update(Message::ToggleOlderEvents);
+        assert_eq!(app.query, "no matches");
+        let _ = app.update(Message::Filter(String::new()));
+        assert_eq!(app.visible_events().len(), 1);
+        assert_eq!(app.preferences, preferences);
+        assert_eq!(
+            (app.data.events.len(), app.github_epoch, app.arrivals.len()),
+            counts
+        );
+        app.grouping = Grouping::Repositories;
+        assert_eq!(
+            app.visible_events().len(),
+            1,
+            "grouping uses the same time window"
+        );
+    }
+
+    #[test]
     fn startup_resets_feed_navigation_but_preserves_tree_and_subscriptions() {
         let mut app = app();
         let _ = app.update(Message::RepositoryKinds(201, false));
@@ -4793,6 +5055,12 @@ mod tests {
         assert_eq!(restored.grouping, Grouping::All);
         assert!(!restored.drill.is_active());
         assert!(restored.preferences.expanded_repositories.contains(&201));
+        assert!(
+            !restored.show_all_events,
+            "startup defaults to the last 24 hours"
+        );
+        assert!(restored.visible_events().is_empty());
+        let _ = restored.update(Message::ToggleOlderEvents);
         assert_eq!(restored.visible_events().len(), 21);
         let _ = restored.update(Message::Repository(201, false));
         assert_eq!(restored.visible_events().len(), 20);
@@ -5126,6 +5394,7 @@ mod tests {
             // This regression deliberately exercises the legacy Events-only protocol.
             app.github = LiveState::new(Clock::now());
             app.supplementary_events = false;
+            app.show_all_events = true; // This protocol test deliberately includes older pages.
             if archived {
                 app.event_archive = Some(archive.clone());
             }
@@ -5593,6 +5862,62 @@ mod tests {
     }
 
     #[test]
+    fn menu_debug_reuses_window_without_changing_the_active_page() {
+        let mut app = app();
+        app.window = Some(window::Id::unique());
+        let _ = app.update(Message::Settings);
+        let size = app.target_size();
+        let _ = app.action(Action::Debug);
+        let id = app.debug_window.expect("menu opens Debug");
+        let _ = app.action(Action::Debug);
+        assert_eq!(app.debug_window, Some(id));
+        assert_eq!(app.page, Page::Settings);
+        assert_eq!(app.target_size(), size);
+    }
+
+    #[test]
+    fn debug_request_counts_only_dispatched_requests_and_clear_keeps_totals() {
+        let mut app = app();
+        let _ = app.poll_github(); // offline: not a dispatch
+        assert!(
+            app.request_counts
+                .summary()
+                .contains("account / discovery: 0")
+        );
+        app.preferences.live_github = true;
+        let task = app.poll_github();
+        assert!(
+            app.request_counts
+                .summary()
+                .contains("account / discovery: 1")
+        );
+        assert!(app.request_counts.summary().contains("polling: 0"));
+        let _ = app.poll_github(); // transport already running
+        let _ = app.update(Message::ClearDebug);
+        assert!(
+            app.request_counts
+                .summary()
+                .contains("account / discovery: 1")
+        );
+        drop(task); // never execute a live request in this test
+
+        let (mut app, path) = resource_app("debug-request-counts");
+        let request = native_request(&mut app, 4);
+        assert!(request.is_collection());
+        app.request_counts.record(&request);
+        assert!(app.request_counts.summary().contains("polling: 1"));
+        assert!(
+            app.request_counts
+                .summary()
+                .contains("account / discovery: 0")
+        );
+        let _ = app.update(Message::RefreshGithub);
+        assert!(app.request_counts.summary().contains("polling: 1"));
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn repeated_manual_refresh_is_debounced_until_one_due_tick() {
         let mut app = app();
         app.preferences.live_github = true;
@@ -5711,7 +6036,8 @@ mod tests {
         let preferences: Preferences =
             serde_json::from_slice(&serde_json::to_vec(&app.preferences).unwrap()).unwrap();
         assert_eq!(preferences, app.preferences);
-        let restored = App::new(preferences, None, None);
+        let mut restored = App::new(preferences, None, None);
+        restored.show_all_events = true; // Keep dated subscription fixtures visible.
         assert_eq!(restored.preferences.github, app.preferences.github);
         restored
     }
@@ -6768,6 +7094,7 @@ mod tests {
             preferences.sounds.enabled = true;
             preferences.sounds.global = Some("global.wav".into());
             let mut app = App::new(preferences, None, None);
+            app.show_all_events = true; // Test raw-receipt readability, not their age.
             // This regression deliberately exercises the legacy Events-only protocol.
             app.github = LiveState::new(Clock::now());
             app.supplementary_events = false;
