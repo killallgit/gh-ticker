@@ -55,10 +55,10 @@ pub fn check<'a, M: Clone + 'a>(
                 .background
                 .base
                 .text
-                .scale_alpha(if selected || mixed { 1.0 } else { 0.8 }),
+                .scale_alpha(check_opacity(selected, mixed)),
         ),
     });
-    let content = row![icon, text(label).width(Length::Fill)]
+    let content = row![icon, text(label).size(12).width(Length::Fill)]
         .spacing(6)
         .align_y(iced::Alignment::Center);
     toggle(
@@ -70,15 +70,12 @@ pub fn check<'a, M: Clone + 'a>(
     )
 }
 
+fn check_opacity(selected: bool, mixed: bool) -> f32 {
+    if selected || mixed { 1.0 } else { 0.5 }
+}
+
 /// Compact watch control; place after a Fill-width sibling at the row's right edge.
 pub fn eye<'a, M: Clone + 'a>(watched: bool, mixed: bool, message: M) -> Element<'a, M> {
-    let state = if mixed {
-        "Mixed"
-    } else if watched {
-        "Watching"
-    } else {
-        "Watch off"
-    };
     let icon = svg(svg::Handle::from_memory(
         if watched || mixed {
             OPEN_EYE
@@ -99,18 +96,21 @@ pub fn eye<'a, M: Clone + 'a>(watched: bool, mixed: bool, message: M) -> Element
                 .scale_alpha(if watched || mixed { 1.0 } else { 0.8 }),
         ),
     });
-    let action = if watched || mixed {
-        "Stop collecting repository activity"
-    } else {
-        "Start collecting repository activity"
-    };
     toggle(
         icon.into(),
         message,
-        format!("{state}. {action} (app-local watching)"),
+        watch_hint(watched, mixed).into(),
         false,
         watched || mixed,
     )
+}
+
+fn watch_hint(watched: bool, mixed: bool) -> &'static str {
+    if watched || mixed {
+        "Don't watch"
+    } else {
+        "Watch"
+    }
 }
 
 fn toggle<'a, M: Clone + 'a>(
@@ -547,6 +547,22 @@ mod tests {
                 operation::Outcome::Chain(next) => op = next,
                 _ => break,
             }
+        }
+    }
+
+    #[test]
+    fn unchecked_glyph_is_dim_but_checked_and_mixed_glyphs_are_opaque() {
+        assert_eq!(check_opacity(false, false), 0.5);
+        for (selected, mixed) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(check_opacity(selected, mixed), 1.0);
+        }
+    }
+
+    #[test]
+    fn watch_tooltip_is_only_the_next_action() {
+        assert_eq!(watch_hint(false, false), "Watch");
+        for (watched, mixed) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(watch_hint(watched, mixed), "Don't watch");
         }
     }
 

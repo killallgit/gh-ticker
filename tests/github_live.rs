@@ -1176,6 +1176,18 @@ fn debug_summary_reports_scheduler_metadata_without_payloads_or_etags() {
         .next_request(&Filters::default(), PollInterval::default(), clock(base, 2))
         .unwrap();
     let summary = state.debug_summary(clock(base, 2));
+    assert_eq!(state.inflight_endpoint(), Some(request.endpoint.as_str()));
+    let diagnostics = state.polling_diagnostics(clock(base, 2));
+    assert!(
+        diagnostics
+            .iter()
+            .any(|line| line.contains("Resource streams: 0"))
+    );
+    assert_eq!(
+        state.debug_summary(clock(base, 2)),
+        summary,
+        "rendering diagnostics must not mutate scheduling"
+    );
     assert!(
         summary
             .contains("inflight: Events { id: 201, page: 1 } /repos/sample-org/widget-api/events")
@@ -1219,6 +1231,11 @@ fn debug_summary_reports_scheduler_metadata_without_payloads_or_etags() {
         assert!(summary.contains(expected), "{summary}");
     }
     assert!(!summary.contains("private-"));
+    assert_eq!(state.inflight_endpoint(), None);
+    let diagnostics = state.polling_diagnostics(clock(base, 62)).join("\n");
+    assert!(diagnostics.contains("GitHub budget remaining: 0"));
+    assert!(diagnostics.contains("Budget reset (Unix seconds): 1600"));
+    assert!(!diagnostics.contains("private-"));
     let blocked = state.blocked_repositories();
     assert_eq!(blocked.len(), 1);
     assert_eq!((blocked[0].0, blocked[0].1), (201, "sample-org/widget-api"));

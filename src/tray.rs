@@ -2,6 +2,7 @@
 pub enum Action {
     Show,
     Settings,
+    Debug,
     ResetPosition,
     Quit,
 }
@@ -18,6 +19,7 @@ mod native {
         _icon: TrayIcon,
         show: MenuItem,
         settings: MenuItem,
+        debug: MenuItem,
         reset: MenuItem,
         quit: MenuItem,
     }
@@ -27,11 +29,13 @@ mod native {
             let menu = Menu::new();
             let show = MenuItem::new("Show activity", true, None);
             let settings = MenuItem::new("Settings…", true, None);
+            let debug = MenuItem::new("Open Debug…", true, None);
             let reset = MenuItem::new("Reset overlay position", true, None);
             let quit = MenuItem::new("Quit GH Ticker", true, None);
             menu.append_items(&[
                 &show,
                 &settings,
+                &debug,
                 &reset,
                 &PredefinedMenuItem::separator(),
                 &quit,
@@ -66,6 +70,7 @@ mod native {
                 _icon: icon,
                 show,
                 settings,
+                debug,
                 reset,
                 quit,
             })
@@ -77,6 +82,8 @@ mod native {
                     Action::Show
                 } else if event.id == *self.settings.id() {
                     Action::Settings
+                } else if event.id == *self.debug.id() {
+                    Action::Debug
                 } else if event.id == *self.reset.id() {
                     Action::ResetPosition
                 } else if event.id == *self.quit.id() {
