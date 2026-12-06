@@ -1112,6 +1112,9 @@ impl LiveState {
                     if let Some(etag) = response.header("etag") {
                         cached.etag = Some(etag.to_owned());
                     }
+                    if response.header("link").is_some() {
+                        cached.has_next = has_next(response);
+                    }
                     cached
                 })
                 .ok_or("GitHub resource HTTP 304 without cached page; cycle not applied")
@@ -1154,6 +1157,25 @@ impl LiveState {
             job.page += 1;
             job.due = now.monotonic;
             return Completion::AppliedQuietly;
+        }
+        // Pagination is not a point-in-time view: insertions between pages can
+        // overlap keys, and any endpoint can return duplicate rows. Reject the
+        // entire cycle before it reaches the durable queue; retrying an invalid
+        // snapshot there would permanently block all collection.
+        let mut keys = BTreeSet::new();
+        if job
+            .staged
+            .iter()
+            .flat_map(|page| &page.records)
+            .any(|record| !keys.insert(&record.key))
+        {
+            self.fail(
+                request,
+                "GitHub resource inventory contains duplicate keys; cycle not applied",
+                Duration::ZERO,
+                now,
+            );
+            return Completion::Ignored;
         }
         let snapshot = ResourceSnapshot {
             token: request.request_key(),

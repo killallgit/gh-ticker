@@ -1079,3 +1079,169 @@ fn discarded_reply_requires_same_session_and_known_identity() {
     h.second += 1;
     assert!(h.next().is_some());
 }
+
+#[test]
+fn duplicate_inventories_never_publish_and_retry_quietly_without_poisoning_scheduler() {
+    for cross_page in [false, true] {
+        let mut h = Harness::new();
+        h.drain_initial();
+        let r = h.target(ResourceKind::Branches);
+        let rejected_token = if cross_page {
+            assert!(matches!(
+                h.finish(
+                    r,
+                    response(
+                        200,
+                        json!([branch("main")]),
+                        &[("etag", "invalid-p1"), ("link", "<ignored>; rel=\"next\"")]
+                    )
+                ),
+                Completion::AppliedQuietly
+            ));
+            h.second += 1;
+            let r = h.next().unwrap();
+            assert!(r.endpoint.ends_with("page=2"));
+            let token = r.request_key();
+            assert!(matches!(
+                h.finish(
+                    r,
+                    response(200, json!([branch("main")]), &[("etag", "invalid-p2")])
+                ),
+                Completion::Ignored
+            ));
+            token
+        } else {
+            let token = r.request_key();
+            assert!(matches!(
+                h.finish(
+                    r,
+                    response(
+                        200,
+                        json!([branch("main"), branch("main")]),
+                        &[("etag", "invalid-p1")]
+                    )
+                ),
+                Completion::Ignored
+            ));
+            token
+        };
+        assert!(h.state.problem().unwrap().contains("duplicate"));
+        assert!(!h.state.ack_resource(&rejected_token, h.clock()));
+        assert!(h.next().is_none());
+        h.second += 60;
+        let healthy = h
+            .next()
+            .expect("healthy jobs resume at bounded backoff deadline");
+        assert_ne!(
+            healthy.resource_context().map(|(_, kind)| kind),
+            Some(ResourceKind::Branches)
+        );
+        if let Some((_, kind)) = healthy.resource_context() {
+            let s = h.snapshot(healthy, response(200, empty(kind), &[]));
+            h.ack(&s);
+        } else {
+            h.finish(healthy, response(200, json!([]), &[]));
+        }
+        h.second += 1;
+        let retry = h.target(ResourceKind::Branches);
+        assert!(retry.endpoint.ends_with("page=1"));
+        assert_eq!(retry.etag.as_deref(), Some("initial"));
+        let s = h.snapshot(
+            retry,
+            response(200, json!([branch("clean")]), &[("etag", "clean")]),
+        );
+        assert!(s.baseline);
+        assert_eq!(s.records.len(), 1);
+        assert!(h.feed.events.is_empty());
+        h.ack(&s);
+        h.second += 1;
+        let retry = h.target(ResourceKind::Branches);
+        assert_eq!(retry.etag.as_deref(), Some("clean"));
+        let s = h.snapshot(retry, response(304, json!(null), &[]));
+        assert!(!s.baseline);
+        assert_eq!(s.records.len(), 1);
+        h.ack(&s);
+    }
+}
+
+#[test]
+fn conditional_branch_link_transitions_replace_cached_pagination_and_etags() {
+    let mut h = Harness::new();
+    let r = h.next().unwrap();
+    let s = h.snapshot(r, response(200, json!([branch("main")]), &[("etag", "p1")]));
+    h.ack(&s);
+    h.second += 1;
+    let r = h.target(ResourceKind::Branches);
+    assert_eq!(r.etag.as_deref(), Some("p1"));
+    assert!(matches!(
+        h.finish(
+            r,
+            response(
+                304,
+                json!(null),
+                &[("etag", "p1-new"), ("link", "<ignored>; rel=\"next\"")]
+            )
+        ),
+        Completion::AppliedQuietly
+    ));
+    h.second += 1;
+    let r = h.next().unwrap();
+    assert!(r.endpoint.ends_with("page=2"));
+    assert_eq!(r.etag, None);
+    assert!(matches!(
+        h.finish(
+            r,
+            response(
+                200,
+                json!([branch("dev")]),
+                &[("etag", "p2"), ("link", "<ignored>; rel=\"next\"")]
+            )
+        ),
+        Completion::AppliedQuietly
+    ));
+    h.second += 1;
+    let r = h.next().unwrap();
+    assert!(r.endpoint.ends_with("page=3"));
+    let s = h.snapshot(
+        r,
+        response(200, json!([branch("third")]), &[("etag", "p3")]),
+    );
+    assert_eq!(s.records.len(), 3);
+    assert!(!s.baseline);
+    h.ack(&s);
+    h.second += 1;
+    let r = h.target(ResourceKind::Branches);
+    assert_eq!(r.etag.as_deref(), Some("p1-new"));
+    // Absent Link keeps the committed next-page relationship.
+    assert!(matches!(
+        h.finish(r, response(304, json!(null), &[])),
+        Completion::AppliedQuietly
+    ));
+    h.second += 1;
+    let r = h.next().unwrap();
+    assert!(r.endpoint.ends_with("page=2"));
+    assert_eq!(r.etag.as_deref(), Some("p2"));
+    // Explicit Link without next terminates the inventory, dropping cached page 3.
+    let s = h.snapshot(
+        r,
+        response(
+            304,
+            json!(null),
+            &[("etag", "p2-new"), ("link", "<ignored>; rel=\"prev\"")],
+        ),
+    );
+    assert_eq!(s.records.len(), 2);
+    h.ack(&s);
+    h.second += 1;
+    let r = h.target(ResourceKind::Branches);
+    assert!(matches!(
+        h.finish(r, response(304, json!(null), &[])),
+        Completion::AppliedQuietly
+    ));
+    h.second += 1;
+    let r = h.next().unwrap();
+    assert_eq!(r.etag.as_deref(), Some("p2-new"));
+    let s = h.snapshot(r, response(304, json!(null), &[]));
+    assert_eq!(s.records.len(), 2);
+    h.ack(&s);
+}

@@ -2268,6 +2268,112 @@ mod tests {
     }
 
     #[test]
+    fn resource_duplicate_inventory_preserves_receipts_without_poisoning_app_queue() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        for cross_page in [false, true] {
+            let (mut app, path) = resource_app("duplicate-resource");
+            let mut second = 4;
+            let request = next_branch(&mut app, &mut second);
+            let _ = native_reply(&mut app, request, 200, native_body(ResourceKind::Branches));
+            let mut rows: serde_json::Value = serde_json::from_slice(&changed_branches()).unwrap();
+            rows.as_array_mut().unwrap().truncate(1);
+            let page = serde_json::to_vec(&rows).unwrap();
+            let mut receipts = Vec::new();
+            second = 65;
+            let request = next_branch(&mut app, &mut second);
+            let committed = archive_count(&path, "resource_committed_snapshots");
+            if cross_page {
+                receipts.push((request.request_key(), page.clone()));
+                let _ = app.update(Message::GithubReply {
+                    epoch: app.github_epoch,
+                    request,
+                    result: Ok(Response {
+                        status: 200,
+                        headers: [
+                            ("etag".into(), "invalid-page-one".into()),
+                            ("link".into(), "<ignored>; rel=\"next\"".into()),
+                        ]
+                        .into(),
+                        body: page.clone(),
+                    }),
+                });
+                assert!(app.pending_resources.is_empty());
+                second += 2;
+                let request = native_request(&mut app, second);
+                assert!(request.endpoint.ends_with("page=2"));
+                receipts.push((request.request_key(), page.clone()));
+                let _ = native_reply(&mut app, request, 200, page);
+            } else {
+                let row = rows[0].clone();
+                rows.as_array_mut().unwrap().push(row);
+                let body = serde_json::to_vec(&rows).unwrap();
+                receipts.push((request.request_key(), body.clone()));
+                let _ = native_reply(&mut app, request, 200, body);
+            }
+            assert!(app.github.problem().unwrap().contains("duplicate"));
+            assert!(app.pending_resources.is_empty());
+            assert!(app.resource_receipts.is_empty());
+            assert!(app.pending_replies.is_empty());
+            assert!(app.archive_warning.is_none());
+            assert_eq!(
+                archive_count(&path, "resource_committed_snapshots"),
+                committed
+            );
+            assert_eq!(archive_count(&path, "resource_observation_history"), 0);
+            let reader = rusqlite::Connection::open(&path).unwrap();
+            for (key, bytes) in receipts {
+                let saved: Vec<u8> = reader
+                    .query_row(
+                        "SELECT body FROM resource_receipts WHERE request_key=?1",
+                        [&key],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(saved, bytes);
+            }
+            // Healthy streams and then the failed stream can run after backoff.
+            second = 130;
+            let retry = (0..20)
+                .find_map(|_| {
+                    second += 2;
+                    let request = native_request(&mut app, second);
+                    let Some((_, kind)) = request.resource_context() else {
+                        let _ = native_reply(&mut app, request, 200, b"[]".to_vec());
+                        return None;
+                    };
+                    if kind == ResourceKind::Branches {
+                        return Some(request);
+                    }
+                    // Replies use real App time, while requests use a virtual
+                    // future clock. Pace healthy streams so they do not become
+                    // perpetually due ahead of the failed stream in this test.
+                    let _ = app.update(Message::GithubReply {
+                        epoch: app.github_epoch,
+                        request,
+                        result: Ok(Response {
+                            status: 200,
+                            headers: [("x-poll-interval".into(), "3600".into())].into(),
+                            body: native_body(kind),
+                        }),
+                    });
+                    None
+                })
+                .expect("failed stream retries after healthy streams progress");
+            assert!(archive_count(&path, "resource_committed_snapshots") > committed);
+            assert!(retry.endpoint.ends_with("page=1"));
+            assert_eq!(retry.etag.as_deref(), Some("native-etag"));
+            let _ = native_reply(&mut app, retry, 200, changed_branches());
+            assert!(app.pending_resources.is_empty());
+            assert_eq!(archive_count(&path, "resource_observation_history"), 0);
+            assert!(app.data.events.is_empty());
+            assert!(app.arrivals.is_empty());
+            assert!(!app.sound_playing);
+            drop((app, reader));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn resource_snapshot_failure_defers_feed_effects_and_cache_ack_until_commit_retry() {
         use gh_ticker::sources::github::resources::ResourceKind;
         let (mut app, path) = resource_app("snapshot-retry");
