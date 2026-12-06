@@ -83,6 +83,7 @@ struct PendingResource {
 }
 
 struct PendingReply {
+    received_at: Clock,
     epoch: u64,
     request: Request,
     result: Result<Response, Error>,
@@ -105,6 +106,8 @@ pub struct App {
     sound_queue: VecDeque<PathBuf>,
     sound_epoch: u64,
     sound_task: Option<iced::task::Handle>,
+    #[cfg(test)]
+    fake_audio: bool,
     page: Page,
     subscription_tab: SubscriptionTab,
     subscription_query: String,
@@ -114,6 +117,8 @@ pub struct App {
     filter_actions_open: bool,
     arrivals: std::collections::BTreeMap<String, Instant>,
     tray: Option<Tray>,
+    #[cfg(test)]
+    tray_action: Option<Action>,
     warning: Option<String>,
     save_warning: Option<String>,
     save_due: Option<Instant>,
@@ -294,6 +299,8 @@ impl App {
             sound_queue: VecDeque::new(),
             sound_epoch: 0,
             sound_task: None,
+            #[cfg(test)]
+            fake_audio: false,
             page: Page::Activity,
             subscription_tab: preferences.subscriptions.tab,
             subscription_query: preferences
@@ -305,6 +312,8 @@ impl App {
             filter_actions_open: false,
             arrivals: Default::default(),
             tray: None,
+            #[cfg(test)]
+            tray_action: None,
             warning,
             save_warning: None,
             save_due: None,
@@ -372,6 +381,16 @@ impl App {
     }
     pub fn debug_window_id(&self) -> Option<window::Id> {
         self.debug_window
+    }
+
+    fn debug_window_settings() -> window::Settings {
+        window::Settings {
+            size: Size::new(760.0, 460.0),
+            min_size: Some(Size::new(520.0, 300.0)),
+            level: window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            ..Default::default()
+        }
     }
 
     pub fn debug_geometry(&self) -> String {
@@ -460,8 +479,17 @@ impl App {
         self.sound_playing = true;
         self.sound_epoch = self.sound_epoch.wrapping_add(1);
         let epoch = self.sound_epoch;
+        #[cfg(test)]
+        let fake_audio = self.fake_audio;
         let (task, handle) = Task::perform(
-            async move { sound::play(&path).await.map_err(|error| error.to_string()) },
+            async move {
+                #[cfg(test)]
+                if fake_audio {
+                    tokio::task::yield_now().await;
+                    return Ok(());
+                }
+                sound::play(&path).await.map_err(|error| error.to_string())
+            },
             move |result| Message::SoundFinished(epoch, result),
         )
         .abortable();
@@ -909,8 +937,75 @@ impl App {
         }
     }
 
+    fn receive_github_reply(
+        &mut self,
+        epoch: u64,
+        request: Request,
+        result: Result<Response, Error>,
+        received_at: Clock,
+    ) -> Task<Message> {
+        self.log_debug(match &result {
+            Ok(response) => format!(
+                "HTTP {} {} · remaining {} · retry-after {}",
+                response.status,
+                request.endpoint,
+                response
+                    .headers
+                    .get("x-ratelimit-remaining")
+                    .map_or("unknown", String::as_str),
+                response
+                    .headers
+                    .get("retry-after")
+                    .map_or("none", String::as_str)
+            ),
+            Err(error) => format!("Failed {} · {error}", request.endpoint),
+        });
+        if let (Some((scope, kind)), Ok(response)) = (request.resource_context(), &result) {
+            self.resource_receipts.push_back(ResourceReceipt {
+                request_key: request.request_key(),
+                scope,
+                kind,
+                endpoint: request.endpoint.clone(),
+                status: response.status,
+                observed_at: chrono::DateTime::<chrono::Utc>::from(received_at.wall)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                etag: response.headers.get("etag").cloned(),
+                body: response.body.clone(),
+            });
+        }
+        if request.is_event_feed()
+            && let Ok(response) = &result
+            && response.status == 200
+        {
+            match serde_json::from_slice::<Vec<serde_json::Value>>(&response.body) {
+                Ok(events) => {
+                    // Capture receipt policy now, not when a paused queue is retried.
+                    let origin = if self.supplementary_events {
+                        "supplementary-live"
+                    } else {
+                        "live"
+                    };
+                    self.archive_events(origin, &events);
+                }
+                Err(_) => {
+                    self.archive_warning =
+                        Some("Could not decode received events for the archive".to_owned())
+                }
+            }
+        }
+        self.pending_replies.push_back(PendingReply {
+            received_at,
+            epoch,
+            request,
+            result,
+        });
+        self.flush_archive();
+        self.flush_pending_replies()
+    }
+
     fn finish_github_reply(&mut self, reply: PendingReply) -> Task<Message> {
         let PendingReply {
+            received_at,
             epoch,
             request,
             result,
@@ -937,9 +1032,9 @@ impl App {
         } else {
             &mut self.data
         };
-        let completion = self
-            .github
-            .finish_batch(request, result, feed, Clock::now());
+        let completion =
+            self.github
+                .finish_batch_received_at(request, result, feed, Clock::now(), received_at);
         let accepted = !matches!(completion, Completion::Ignored);
         if accepted && account_before != self.github.account.as_ref().map(|account| account.id) {
             self.discovery_notices.reset();
@@ -1568,61 +1663,7 @@ impl App {
                 request,
                 result,
             } => {
-                self.log_debug(match &result {
-                    Ok(response) => format!(
-                        "HTTP {} {} · remaining {} · retry-after {}",
-                        response.status,
-                        request.endpoint,
-                        response
-                            .headers
-                            .get("x-ratelimit-remaining")
-                            .map_or("unknown", String::as_str),
-                        response
-                            .headers
-                            .get("retry-after")
-                            .map_or("none", String::as_str)
-                    ),
-                    Err(error) => format!("Failed {} · {error}", request.endpoint),
-                });
-                if let (Some((scope, kind)), Ok(response)) = (request.resource_context(), &result) {
-                    self.resource_receipts.push_back(ResourceReceipt {
-                        request_key: request.request_key(),
-                        scope,
-                        kind,
-                        endpoint: request.endpoint.clone(),
-                        status: response.status,
-                        observed_at: chrono::Utc::now().to_rfc3339(),
-                        etag: response.headers.get("etag").cloned(),
-                        body: response.body.clone(),
-                    });
-                }
-                if request.is_event_feed()
-                    && let Ok(response) = &result
-                    && response.status == 200
-                {
-                    match serde_json::from_slice::<Vec<serde_json::Value>>(&response.body) {
-                        Ok(events) => {
-                            // Capture receipt policy now, not when a paused queue is retried.
-                            let origin = if self.supplementary_events {
-                                "supplementary-live"
-                            } else {
-                                "live"
-                            };
-                            self.archive_events(origin, &events);
-                        }
-                        Err(_) => {
-                            self.archive_warning =
-                                Some("Could not decode received events for the archive".to_owned())
-                        }
-                    }
-                }
-                self.pending_replies.push_back(PendingReply {
-                    epoch,
-                    request,
-                    result,
-                });
-                self.flush_archive();
-                return self.flush_pending_replies();
+                return self.receive_github_reply(epoch, request, result, Clock::now());
             }
             Message::SoundEnabled(enabled) => {
                 self.preferences.sounds.enabled = enabled;
@@ -1846,14 +1887,9 @@ impl App {
                 if let Some(id) = self.debug_window_id() {
                     return window::gain_focus(id);
                 }
-                let (id, task) = window::open(window::Settings {
-                    size: Size::new(760.0, 460.0),
-                    min_size: Some(Size::new(520.0, 300.0)),
-                    exit_on_close_request: false,
-                    ..Default::default()
-                });
+                let (id, task) = window::open(Self::debug_window_settings());
                 self.debug_window = Some(id);
-                return task.discard();
+                return task.discard().chain(window::gain_focus(id));
             }
             Message::CloseDebug => {
                 return self
@@ -1963,8 +1999,11 @@ impl App {
                 if self.save_due.is_some_and(|due| Instant::now() >= due) {
                     self.persist();
                 }
-                if let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
-                    return self.action(action);
+                let action = self.tray.as_ref().and_then(Tray::poll);
+                #[cfg(test)]
+                let action = self.tray_action.take().or(action);
+                if let Some(action) = action {
+                    return Task::batch([replies, resources, self.action(action)]);
                 }
                 let fit = if self.fit_due.is_some_and(|due| Instant::now() >= due) {
                     self.fit_due = None;
@@ -2108,6 +2147,23 @@ mod tests {
         panic!("branches starved");
     }
 
+    fn next_release(app: &mut App, second: &mut u64) -> Request {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        for _ in 0..20 {
+            *second += 2;
+            let request = native_request(app, *second);
+            if let Some((_, kind)) = request.resource_context() {
+                if kind == ResourceKind::Releases {
+                    return request;
+                }
+                let _ = native_reply(app, request, 200, native_body(kind));
+            } else {
+                let _ = native_reply(app, request, 200, b"[]".to_vec());
+            }
+        }
+        panic!("releases starved");
+    }
+
     fn changed_branches() -> Vec<u8> {
         use gh_ticker::sources::github::resources::ResourceKind;
         let mut rows: serde_json::Value =
@@ -2220,6 +2276,489 @@ mod tests {
             1
         );
         drop((quiet, effects, app));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn production_release_publication_drafts_receipts_and_exact_effects() {
+        use serde_json::json;
+        let (mut app, path) = resource_app("release-publication");
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        let old = "2020-01-01T00:00:00Z";
+        let release = |id, draft, published| {
+            json!({"id":id,"tag_name":format!("v{id}"),
+            "draft":draft,"prerelease":false,"created_at":old,"published_at":published,"author":null})
+        };
+        let mut rows = vec![
+            release(1, false, json!(old)),
+            release(2, true, json!(null)),
+            release(3, false, json!(null)),
+        ];
+        let mut second = 4;
+        let mut expected_count = 0;
+        for phase in 0..8 {
+            second += 65;
+            if phase == 6 {
+                app.cancel_github(); // Explicit rebaseline must remain quiet.
+            }
+            if phase == 7 {
+                let archive = app.event_archive.clone();
+                app = App::new(app.preferences.clone(), None, None);
+                app.event_archive = archive;
+                for body in [
+                    json!({"id":101,"login":"sample-alex"}),
+                    json!([{"id":201,"full_name":"sample-org/widget-api"}]),
+                ] {
+                    let request = native_request(&mut app, second);
+                    second += 2;
+                    let _ =
+                        native_reply(&mut app, request, 200, serde_json::to_vec(&body).unwrap());
+                }
+            }
+            let request = next_release(&mut app, &mut second);
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+            match phase {
+                1 => {
+                    rows.push(release(4, false, json!(now)));
+                    rows.push(release(5, false, json!(old)));
+                }
+                2 => rows[1]["body"] = json!("draft edit remains meaningful"),
+                3 => {
+                    rows[1]["draft"] = json!(false);
+                    rows[1]["published_at"] = json!(now);
+                }
+                4 => rows[2]["published_at"] = json!(now),
+                6 | 7 => rows.push(release(phase + 10, false, json!(now))),
+                _ => {}
+            }
+            let key = request.request_key();
+            let bytes =
+                format!(" \n{}\n ", serde_json::to_string_pretty(&rows).unwrap()).into_bytes();
+            let effects = native_reply(&mut app, request, 200, bytes.clone());
+            let saved: Vec<u8> = reader
+                .query_row(
+                    "SELECT body FROM resource_receipts WHERE request_key=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(saved, bytes);
+            let eligible = (1..=4).contains(&phase);
+            if eligible {
+                expected_count += 1;
+                let id = format!("resource:{expected_count}");
+                assert_eq!(effects.units(), 1, "phase {phase}");
+                assert_eq!(app.arrivals.keys().collect::<Vec<_>>(), vec![&id]);
+                assert!(app.sound_playing);
+                assert_eq!(
+                    app.data
+                        .events
+                        .iter()
+                        .filter(|e| e.event.id() == id)
+                        .count(),
+                    1
+                );
+                let stored: String = reader
+                    .query_row(
+                        "SELECT observation_json FROM resource_observation_history WHERE id=?1",
+                        [expected_count],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let observation: gh_ticker::sources::github::resources::ResourceObservation =
+                    serde_json::from_str(&stored).unwrap();
+                assert_eq!(observation.id, id);
+                assert_eq!(
+                    observation.raw,
+                    rows[match phase {
+                        1 => 3,
+                        2 | 3 => 1,
+                        _ => 2,
+                    }]
+                );
+                assert_eq!(observation.raw["created_at"], old);
+                assert!(observation.raw["author"].is_null());
+                assert!(observation.source_updated_at.is_none());
+                assert_ne!(observation.observed_at, old);
+                assert_eq!(
+                    observation.key,
+                    match phase {
+                        1 => "4",
+                        2 | 3 => "2",
+                        _ => "3",
+                    }
+                );
+            } else {
+                assert_eq!(effects.units(), 0, "phase {phase}");
+                assert!(app.arrivals.is_empty());
+                assert!(!app.sound_playing);
+            }
+            assert_eq!(
+                archive_count(&path, "resource_observation_history"),
+                expected_count
+            );
+            app.stop_sounds();
+            app.arrivals.clear();
+        }
+        drop((app, reader));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn resource_clock_rollback_quietly_rebaselines_and_collection_recovers() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        let (mut app, path) = resource_app("clock-rollback");
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        let base = Clock::now();
+        let mut second = 4;
+        let mut receipts = Vec::new();
+        // Drive the real scheduler with independent monotonic and wall clocks;
+        // only wall time rolls back. App still owns receipt persistence and ack.
+        for (cycle, wall_second, body, quiet) in [
+            (0, 100, native_body(ResourceKind::Branches), true),
+            (1, 110, changed_branches(), false),
+            (2, 50, native_body(ResourceKind::Branches), true),
+            (3, 60, changed_branches(), true),
+            (4, 120, changed_branches(), true),
+            (5, 130, native_body(ResourceKind::Branches), false),
+        ] {
+            second += 65;
+            let request = next_branch(&mut app, &mut second);
+            let (scope, kind) = request.resource_context().unwrap();
+            let now = Clock {
+                monotonic: base.monotonic + Duration::from_secs(second),
+                wall: base.wall + Duration::from_secs(wall_second),
+            };
+            let observed_at = chrono::DateTime::<chrono::Utc>::from(now.wall)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let key = request.request_key();
+            app.resource_receipts.push_back(ResourceReceipt {
+                request_key: key.clone(),
+                scope: scope.clone(),
+                kind,
+                endpoint: request.endpoint.clone(),
+                status: 200,
+                etag: Some("native-etag".into()),
+                observed_at: observed_at.clone(),
+                body: body.clone(),
+            });
+            app.flush_archive();
+            assert!(app.resource_receipts.is_empty());
+            let completion = app.github.finish_batch(
+                request,
+                Ok(Response {
+                    status: 200,
+                    headers: [("etag".into(), "native-etag".into())].into(),
+                    body: body.clone(),
+                }),
+                &mut app.data,
+                now,
+            );
+            let Completion::ResourceSnapshot(snapshot) = completion else {
+                panic!("complete production snapshot");
+            };
+            assert_eq!(snapshot.observed_at, observed_at);
+            app.pending_resources.push_back(PendingResource {
+                snapshot,
+                epoch: app.github_epoch,
+                canceled: false,
+            });
+            let effects = app.flush_resource_snapshots();
+            assert!(app.pending_resources.is_empty(), "cycle {cycle}");
+            assert!(app.archive_retry_due.is_none());
+            assert!(app.archive_warning.is_none());
+            assert_eq!(effects.units(), usize::from(!quiet));
+            assert_eq!(app.arrivals.is_empty(), quiet);
+            assert_eq!(app.sound_playing, !quiet);
+            app.stop_sounds();
+            app.arrivals.clear();
+            let baseline: bool = reader
+                .query_row(
+                    "SELECT baseline FROM resource_committed_snapshots WHERE token=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            // Catching up with unchanged state is silent, but no longer a baseline.
+            assert_eq!(baseline, cycle == 0 || cycle == 2 || cycle == 3);
+            let checkpoint: String = reader.query_row(
+                "SELECT last_complete_at FROM resource_stream_checkpoint WHERE kind='\"Branches\"'",
+                [], |r| r.get(0),
+            ).unwrap();
+            let expected_second = if cycle == 2 || cycle == 3 {
+                110
+            } else {
+                wall_second
+            };
+            assert_eq!(
+                chrono::DateTime::parse_from_rfc3339(&checkpoint)
+                    .unwrap()
+                    .timestamp_millis(),
+                chrono::DateTime::<chrono::Utc>::from(
+                    base.wall + Duration::from_secs(expected_second)
+                )
+                .timestamp_millis()
+            );
+            receipts.push((key, body));
+        }
+        assert_eq!(archive_count(&path, "resource_observation_history"), 2);
+        for (key, bytes) in receipts {
+            let saved: Vec<u8> = reader
+                .query_row(
+                    "SELECT body FROM resource_receipts WHERE request_key=?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(saved, bytes);
+        }
+        let observations: Vec<String> = reader
+            .prepare("SELECT observation_json FROM resource_observation_history ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (json, second) in observations.iter().zip([110, 130]) {
+            let observation: gh_ticker::sources::github::resources::ResourceObservation =
+                serde_json::from_str(json).unwrap();
+            assert_eq!(
+                observation.observed_at,
+                chrono::DateTime::<chrono::Utc>::from(base.wall + Duration::from_secs(second))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            );
+            assert!(observation.source_updated_at.is_none());
+        }
+        drop((app, reader));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn delayed_resource_receipt_keeps_arrival_checkpoint_and_next_birth_visible() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        fn next_issue(app: &mut App, second: &mut u64) -> Request {
+            for _ in 0..20 {
+                *second += 2;
+                let request = native_request(app, *second);
+                if let Some((_, kind)) = request.resource_context() {
+                    if kind == ResourceKind::Issues {
+                        return request;
+                    }
+                    let _ = native_reply(app, request, 200, native_body(kind));
+                } else {
+                    let _ = native_reply(app, request, 200, b"[]".to_vec());
+                }
+            }
+            panic!("issues starved");
+        }
+        let (mut app, path) = resource_app("receipt-arrival-checkpoint");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let mut second = 4;
+        let baseline = next_issue(&mut app, &mut second);
+        let baseline_key = baseline.request_key();
+        let committed_before = archive_count(&path, "resource_committed_snapshots");
+        let now = Clock::now();
+        // The response arrived five minutes before durable storage recovered.
+        let arrival = Clock {
+            monotonic: now.monotonic - Duration::from_secs(300),
+            wall: now.wall - Duration::from_secs(300),
+        };
+        let arrival_text = chrono::DateTime::<chrono::Utc>::from(arrival.wall)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        writer.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON resource_receipts BEGIN SELECT RAISE(FAIL,'receipt unavailable'); END;").unwrap();
+        let _ = app.receive_github_reply(
+            app.github_epoch,
+            baseline,
+            Ok(Response {
+                status: 200,
+                headers: [("etag".into(), "baseline-etag".into())].into(),
+                body: b"[]".to_vec(),
+            }),
+            arrival,
+        );
+        assert_eq!(app.pending_replies.len(), 1);
+        assert_eq!(app.resource_receipts.len(), 1);
+        assert!(app.archive_warning.is_some());
+        assert_eq!(app.poll_github().units(), 0);
+        assert_eq!(
+            archive_count(&path, "resource_committed_snapshots"),
+            committed_before
+        );
+        writer.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+        // Recovery alone must not bypass genuine storage retry backoff.
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.resource_receipts.len(), 1);
+        app.archive_retry_due = None;
+        let _ = app.update(Message::Tick);
+        assert!(app.pending_replies.is_empty());
+        assert!(app.resource_receipts.is_empty());
+        assert!(app.pending_resources.is_empty());
+
+        let checkpoint: String = writer.query_row(
+            "SELECT last_complete_at FROM resource_stream_checkpoint WHERE kind=(SELECT kind FROM resource_receipts WHERE request_key=?1)",
+            [&baseline_key], |row| row.get(0)).unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&checkpoint).unwrap(),
+            chrono::DateTime::parse_from_rfc3339(&arrival_text).unwrap()
+        );
+
+        second += 65;
+        let next = next_issue(&mut app, &mut second);
+        assert_eq!(next.etag.as_deref(), Some("baseline-etag"));
+        let next_key = next.request_key();
+        let born = chrono::DateTime::<chrono::Utc>::from(arrival.wall + Duration::from_secs(180))
+            .to_rfc3339();
+        let bytes = serde_json::to_vec(&serde_json::json!([{
+            "id": 9001, "number": 1, "title": "Synthetic issue born during storage outage",
+            "state": "open", "created_at": born, "updated_at": born
+        }]))
+        .unwrap();
+        let _ = native_reply(&mut app, next, 200, bytes.clone());
+        assert_eq!(
+            archive_count(&path, "resource_observation_history"),
+            1,
+            "a birth after the sampled response must not become quiet backfill"
+        );
+        assert_eq!(app.arrivals.len(), 1);
+        assert_eq!(
+            app.data
+                .events
+                .iter()
+                .filter(|entry| matches!(&entry.event,
+            ActivityRecord::Resource(observation) if observation.scope.repository_id == 201))
+                .count(),
+            1
+        );
+        let _ = app.update(Message::Tick);
+        assert_eq!(archive_count(&path, "resource_observation_history"), 1);
+        for (key, expected) in [(baseline_key, b"[]".to_vec()), (next_key.clone(), bytes)] {
+            let (count, raw): (i64, Vec<u8>) = writer
+                .query_row(
+                    "SELECT count(*), body FROM resource_receipts WHERE request_key=?1",
+                    [&key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(raw, expected);
+        }
+        let baseline_time: String = writer
+            .query_row(
+                "SELECT observed_at FROM resource_receipts WHERE etag='baseline-etag'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(baseline_time, arrival_text);
+        let observation_json: String = writer
+            .query_row(
+                "SELECT observation_json FROM resource_observation_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let observation: serde_json::Value = serde_json::from_str(&observation_json).unwrap();
+        let next_time: String = writer
+            .query_row(
+                "SELECT observed_at FROM resource_receipts WHERE request_key=?1",
+                [&next_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observation["observed_at"], next_time);
+        drop((app, writer));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn long_raw_receipt_outage_quietly_rebaselines_then_resumes_live_changes() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        let (mut app, path) = resource_app("long-raw-receipt-outage");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        let mut second = 4;
+        let request = next_branch(&mut app, &mut second);
+        let key = request.request_key();
+        let now = Clock::now();
+        let received_at = Clock {
+            monotonic: now.monotonic - Duration::from_secs(901),
+            wall: now.wall - Duration::from_secs(901),
+        };
+        let observed_at = chrono::DateTime::<chrono::Utc>::from(received_at.wall)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let bytes = native_body(ResourceKind::Branches);
+        writer.execute_batch("CREATE TRIGGER fail_receipt BEFORE INSERT ON resource_receipts BEGIN SELECT RAISE(FAIL,'receipt unavailable'); END;").unwrap();
+        let _ = app.receive_github_reply(
+            app.github_epoch,
+            request,
+            Ok(Response {
+                status: 200,
+                headers: [("etag".into(), "old-sample".into())].into(),
+                body: bytes.clone(),
+            }),
+            received_at,
+        );
+        assert_eq!(app.pending_replies.len(), 1);
+        assert_eq!(app.resource_receipts.len(), 1);
+        assert!(app.pending_resources.is_empty());
+        assert_eq!(archive_count(&path, "resource_committed_snapshots"), 0);
+        assert_eq!(app.poll_github().units(), 0);
+        writer.execute_batch("DROP TRIGGER fail_receipt").unwrap();
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.pending_replies.len(), 1, "retry backoff still applies");
+        app.archive_retry_due = None;
+        let effects = app.update(Message::Tick);
+        assert_eq!(effects.units(), 0);
+        assert!(app.pending_replies.is_empty());
+        assert!(app.resource_receipts.is_empty());
+        assert!(app.pending_resources.is_empty());
+        assert_eq!(archive_count(&path, "resource_committed_snapshots"), 1);
+        let (saved, receipt_time): (Vec<u8>, String) = writer
+            .query_row(
+                "SELECT body, observed_at FROM resource_receipts WHERE request_key=?1",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, bytes);
+        assert_eq!(receipt_time, observed_at);
+        let sample_time: String = writer
+            .query_row(
+                "SELECT last_complete_at FROM resource_stream_checkpoint WHERE kind='\"Branches\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&sample_time).unwrap(),
+            chrono::DateTime::parse_from_rfc3339(&observed_at).unwrap()
+        );
+
+        // Scheduling advances by ordinary intervals, not a >900s jump that could
+        // independently rebase the stream and conceal a lost sample-age check.
+        for (body, quiet) in [(changed_branches(), true), (bytes, false)] {
+            second += 65;
+            let request = next_branch(&mut app, &mut second);
+            let token = request.request_key();
+            let effects = native_reply(&mut app, request, 200, body);
+            assert_eq!(effects.units(), usize::from(!quiet));
+            assert_eq!(app.arrivals.is_empty(), quiet);
+            assert_eq!(app.sound_playing, !quiet);
+            let baseline: bool = writer
+                .query_row(
+                    "SELECT baseline FROM resource_committed_snapshots WHERE token=?1",
+                    [&token],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(baseline, quiet);
+            assert_eq!(
+                archive_count(&path, "resource_observation_history"),
+                i64::from(!quiet)
+            );
+            app.stop_sounds();
+            app.arrivals.clear();
+        }
+        drop((app, writer));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2370,6 +2909,96 @@ mod tests {
             assert!(!app.sound_playing);
             drop((app, reader));
             std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_tray_preserves_retry_sound_completions_and_cancellation() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        use iced::futures::StreamExt;
+
+        // Per-app fakes: no native tray, audio helper, environment mutation, or network.
+        for receipt_failure in [true, false] {
+            for case in 0..5 {
+                let (mut app, path) = resource_app("tick-tray-sound");
+                app.fake_audio = true;
+                let mut second = 4;
+                let request = next_branch(&mut app, &mut second);
+                let _ = native_reply(&mut app, request, 200, native_body(ResourceKind::Branches));
+                second += 65;
+                let request = next_branch(&mut app, &mut second);
+                let writer = rusqlite::Connection::open(&path).unwrap();
+                let table = if receipt_failure {
+                    "resource_receipts"
+                } else {
+                    "resource_committed_snapshots"
+                };
+                writer.execute_batch(&format!("CREATE TRIGGER fail_retry BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL,'storage unavailable'); END;")).unwrap();
+                let _ = native_reply(&mut app, request, 200, changed_branches());
+                assert!(!app.sound_playing);
+                assert_eq!(app.pending_replies.len(), usize::from(receipt_failure));
+                assert_eq!(app.pending_resources.len(), usize::from(!receipt_failure));
+                writer.execute_batch("DROP TRIGGER fail_retry").unwrap();
+                app.archive_retry_due = None;
+                app.tray_action = Some(match case {
+                    1 => Action::Settings,
+                    2 => Action::ResetPosition,
+                    3 => Action::Quit,
+                    _ => Action::Show,
+                });
+                let epoch = app.sound_epoch.wrapping_add(1);
+                let tick = app.update(Message::Tick);
+                assert!(app.pending_replies.is_empty());
+                assert!(app.pending_resources.is_empty());
+                assert_eq!(archive_count(&path, "resource_observation_history"), 1);
+                assert_eq!(app.arrivals.len(), 1);
+                if case == 4 {
+                    let _ = app.update(Message::ActivityEnabled(false));
+                }
+                let canceled = case >= 3;
+                assert_eq!(app.sound_playing, !canceled);
+                if !canceled {
+                    // The completion must also unblock the next queued sound.
+                    app.sound_queue.push_back("second.wav".into());
+                }
+                let mut tasks = VecDeque::from([tick]);
+                let mut completions = 0;
+                while let Some(task) = tasks.pop_front() {
+                    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) =
+                        tokio::time::timeout(Duration::from_secs(2), stream.next())
+                            .await
+                            .expect("headless task stalled")
+                    {
+                        if let iced_runtime::Action::Output(message) = action {
+                            if let Message::SoundFinished(_, result) = &message {
+                                assert!(result.is_ok());
+                                completions += 1;
+                            }
+                            tasks.push_back(app.update(message));
+                        }
+                    }
+                }
+                assert_eq!(
+                    completions,
+                    if canceled { 0 } else { 2 },
+                    "receipt failure={receipt_failure}, tray case={case}"
+                );
+                assert!(!app.sound_playing);
+                assert!(app.sound_task.is_none());
+                assert!(app.sound_queue.is_empty());
+                assert!(app.sound_warning.is_none());
+                if canceled {
+                    assert_ne!(app.sound_epoch, epoch);
+                    let _ = app.update(Message::SoundFinished(epoch, Err("stale".into())));
+                    assert!(!app.sound_playing);
+                    assert!(app.sound_warning.is_none());
+                }
+                drop((app, writer));
+                std::fs::remove_file(path).unwrap();
+            }
         }
     }
 
@@ -4932,6 +5561,14 @@ mod tests {
             restored.preferences.settings_window,
             preferences.settings_window
         );
+    }
+
+    #[test]
+    fn debug_window_is_not_below_the_always_on_top_ticker() {
+        let settings = App::debug_window_settings();
+        assert_eq!(settings.level, window::Level::AlwaysOnTop);
+        assert_eq!(settings.size, Size::new(760.0, 460.0));
+        assert_eq!(settings.min_size, Some(Size::new(520.0, 300.0)));
     }
 
     #[test]

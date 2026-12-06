@@ -405,13 +405,13 @@ impl EventArchive {
             .map(chrono::DateTime::parse_from_rfc3339)
             .transpose()
             .map_err(invalid)?;
-        if prior_completed_at
+        // Wall time can move backwards while request/session ordering remains valid.
+        // Quietly seed current state until time catches up; retain the high-water
+        // checkpoint so neither observations nor birth eligibility move backwards.
+        let clock_rollback = prior_completed_at
             .as_ref()
-            .is_some_and(|prior| prior > &completed_at)
-        {
-            return Err(invalid("snapshot precedes completed checkpoint"));
-        }
-        let quiet = snapshot.baseline || checkpoint.is_none();
+            .is_some_and(|prior| prior > &completed_at);
+        let quiet = snapshot.baseline || checkpoint.is_none() || clock_rollback;
         let mut observations = Vec::new();
         for record in &snapshot.records {
             let version: Option<String> = transaction
@@ -434,7 +434,8 @@ impl EventArchive {
                 Some(ResourceChange::Changed)
             } else if snapshot.kind == ResourceKind::Branches
                 || record
-                    .created_at
+                    .birth_time(snapshot.kind)
+                    .map_err(invalid)?
                     .as_deref()
                     .map(chrono::DateTime::parse_from_rfc3339)
                     .transpose()
@@ -493,7 +494,8 @@ impl EventArchive {
             "INSERT INTO resource_stream_checkpoint VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(host,account_id,repository_id,kind) DO UPDATE SET last_complete_at=excluded.last_complete_at",
             params![scope.host, account, repository, kind,
-                completed_at.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)],
+                completed_at.max(prior_completed_at.unwrap_or(completed_at))
+                    .with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)],
         ).map_err(io::Error::other)?;
         transaction
             .execute(

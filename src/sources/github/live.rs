@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
@@ -230,6 +230,7 @@ impl ResourceJob {
 
 #[derive(Debug)]
 struct DurableSnapshot {
+    sampled_at: Instant,
     snapshot: ResourceSnapshot,
     pages: Vec<ResourcePage>,
 }
@@ -259,6 +260,7 @@ pub struct LiveState {
     outstanding: BTreeSet<u64>,
     events_disabled: BTreeSet<u64>,
     supplement_due: Instant,
+    last_dispatch: Instant,
     discovery: Discovery,
     catalog: BTreeMap<u64, Repository>,
     polls: BTreeMap<u64, Poll>,
@@ -285,6 +287,7 @@ impl LiveState {
             outstanding: BTreeSet::new(),
             events_disabled: BTreeSet::new(),
             supplement_due: after(now.monotonic, Duration::from_secs(900)),
+            last_dispatch: now.monotonic,
             discovery: Discovery::Account,
             catalog: BTreeMap::new(),
             polls: BTreeMap::new(),
@@ -335,7 +338,10 @@ impl LiveState {
         };
         let pending = self.durable.take().expect("checked durable snapshot");
         job.cache = pending.pages;
-        job.warm = true;
+        // Storage acknowledgment paces the next request, but is not a new sample.
+        // A long storage interruption must leave the next fresh cycle quiet even
+        // though moving due/last_finished below hides it from dispatch gap checks.
+        job.warm = now.monotonic <= after(pending.sampled_at, Duration::from_secs(900));
         job.page = 1;
         job.staged.clear();
         job.last_finished = Some(now.monotonic);
@@ -575,9 +581,14 @@ impl LiveState {
         if self.pending.is_some() || self.durable.is_some() || now.monotonic < self.permitted_at {
             return None;
         }
-        for job in &mut self.resource_jobs {
-            if now.monotonic > after(job.due_at(interval), Duration::from_secs(900)) {
-                job.warm = false;
+        // A stream can be overdue for many rounds while other streams keep
+        // collecting. Only treat lateness as a gap when dispatch itself stopped;
+        // the per-stream deadline still allows deliberate slow/server intervals.
+        if now.monotonic > after(self.last_dispatch, Duration::from_secs(900)) {
+            for job in &mut self.resource_jobs {
+                if now.monotonic > after(job.due_at(interval), Duration::from_secs(900)) {
+                    job.warm = false;
+                }
             }
         }
         let (kind, endpoint, etag) = match self.discovery {
@@ -660,6 +671,7 @@ impl LiveState {
                 }
             }
         };
+        self.last_dispatch = now.monotonic;
         self.sequence = self.sequence.wrapping_add(1);
         let request = Request {
             kind,
@@ -694,6 +706,20 @@ impl LiveState {
         result: Result<Response, Error>,
         feed: &mut Feed,
         now: Clock,
+    ) -> Completion {
+        self.finish_batch_received_at(request, result, feed, now, now)
+    }
+
+    /// Finish a queued reply without treating storage recovery as sample receipt.
+    /// Current time still governs quota, retries and scheduling; receipt time only
+    /// timestamps resource samples and determines their age at durable ack.
+    pub fn finish_batch_received_at(
+        &mut self,
+        request: Request,
+        result: Result<Response, Error>,
+        feed: &mut Feed,
+        now: Clock,
+        received_at: Clock,
     ) -> Completion {
         // Even cancelled replies consume shared transport budget. Never apply stale payloads.
         if request.session != self.session {
@@ -758,7 +784,7 @@ impl LiveState {
             return Completion::Ignored;
         }
         if request.resource_context().is_some() {
-            return self.finish_resource(&request, &response, now);
+            return self.finish_resource(&request, &response, now, received_at);
         }
         let valid_status = response.status == 200
             || (response.status == 304
@@ -1003,20 +1029,22 @@ impl LiveState {
 
     fn sync_resource_jobs(&mut self, now: Clock) {
         let Some(account) = &self.account else { return };
-        let mut old = std::mem::take(&mut self.resource_jobs);
+        // Move each job once into an exact-identity index. Repeated Vec::remove
+        // shifts the remaining jobs quadratically on large catalog refreshes.
+        let mut old: HashMap<_, _> = std::mem::take(&mut self.resource_jobs)
+            .into_iter()
+            .map(|job| ((job.scope.clone(), job.kind), job))
+            .collect();
         for repo in self.catalog.values() {
             let Ok(scope) = ResourceScope::new("github.com", account.id, repo.id, &repo.full_name)
             else {
                 continue;
             };
             for kind in ResourceKind::ALL {
-                let job = if let Some(index) = old
-                    .iter()
-                    .position(|job| job.scope == scope && job.kind == kind)
-                {
-                    old.remove(index)
-                } else {
-                    ResourceJob {
+                // Only catalog/kind traversal sets dispatch order, never map iteration.
+                let job = old
+                    .remove(&(scope.clone(), kind))
+                    .unwrap_or_else(|| ResourceJob {
                         scope: scope.clone(),
                         kind,
                         page: 1,
@@ -1028,8 +1056,7 @@ impl LiveState {
                         due: now.monotonic,
                         last_finished: None,
                         server_interval: Duration::ZERO,
-                    }
-                };
+                    });
                 self.resource_jobs.push(job);
             }
         }
@@ -1061,6 +1088,7 @@ impl LiveState {
         request: &Request,
         response: &Response,
         now: Clock,
+        received_at: Clock,
     ) -> Completion {
         let RequestKind::Resource { scope, kind, page } = &request.kind else {
             return Completion::Ignored;
@@ -1181,7 +1209,7 @@ impl LiveState {
             token: request.request_key(),
             scope: scope.clone(),
             kind: *kind,
-            observed_at: chrono::DateTime::<chrono::Utc>::from(now.wall)
+            observed_at: chrono::DateTime::<chrono::Utc>::from(received_at.wall)
                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             records: job
                 .staged
@@ -1191,6 +1219,7 @@ impl LiveState {
             baseline: !job.warm,
         };
         self.durable = Some(DurableSnapshot {
+            sampled_at: received_at.monotonic,
             snapshot: snapshot.clone(),
             pages: std::mem::take(&mut job.staged),
         });
@@ -1333,4 +1362,167 @@ fn budget_delay(remaining: Option<u64>, reset: Option<u64>, wall: SystemTime) ->
 fn after(now: Instant, delay: Duration) -> Instant {
     now.checked_add(delay)
         .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400))
+}
+
+#[cfg(test)]
+mod resource_job_reuse_tests {
+    use super::*;
+
+    fn catalog(state: &mut LiveState, ids: impl IntoIterator<Item = u64>) {
+        state.catalog = ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    Repository {
+                        id,
+                        full_name: format!("org/repo-{id}"),
+                    },
+                )
+            })
+            .collect();
+    }
+
+    #[test]
+    fn reconciliation_moves_whole_jobs_without_resetting_state_or_order() {
+        let now = Clock::now();
+        let mut state = LiveState::for_app(now);
+        state.account = Some(Actor {
+            id: 101,
+            login: "alice".into(),
+        });
+        catalog(&mut state, 1..=32);
+        state.sync_resource_jobs(now);
+        for (i, job) in state.resource_jobs.iter_mut().enumerate() {
+            job.page = 2;
+            job.cache.push(ResourcePage {
+                endpoint: format!("cached-{i}"),
+                etag: Some(format!("etag-{i}")),
+                records: Vec::new(),
+                has_next: true,
+            });
+            job.staged.push(ResourcePage {
+                endpoint: format!("staged-{i}"),
+                etag: Some(format!("pending-{i}")),
+                records: Vec::new(),
+                has_next: false,
+            });
+            job.warm = i % 2 == 0;
+            job.watched = i % 3 == 0;
+            job.blocked = i % 5 == 0;
+            job.due = after(now.monotonic, Duration::from_secs(i as u64));
+            job.last_finished = Some(now.monotonic);
+            job.server_interval = Duration::from_secs(600 + i as u64);
+        }
+        // Match by identity, not prior vector position. Include both lost and new repos.
+        state.resource_jobs.reverse();
+        let original: Vec<_> = state
+            .resource_jobs
+            .iter()
+            .map(|job| {
+                (
+                    job.scope.clone(),
+                    job.kind,
+                    format!("{job:?}"),
+                    job.cache.as_ptr(),
+                    job.staged.as_ptr(),
+                )
+            })
+            .collect();
+        let session = state.session.clone();
+        catalog(&mut state, 2..=33);
+        state.sync_resource_jobs(now);
+        assert_eq!(state.session, session);
+        assert_eq!(state.resource_jobs.len(), 32 * ResourceKind::ALL.len());
+        for (job, (id, kind)) in state
+            .resource_jobs
+            .iter()
+            .zip((2..=33).flat_map(|id| ResourceKind::ALL.map(|kind| (id, kind))))
+        {
+            assert_eq!((job.scope.repository_id, job.kind), (id, kind));
+            if id == 33 {
+                assert_eq!(job.page, 1);
+                assert!(job.cache.is_empty() && job.staged.is_empty());
+                assert!(!job.warm && job.watched && !job.blocked);
+                assert_eq!(job.due, now.monotonic);
+                assert_eq!(job.last_finished, None);
+                assert_eq!(job.server_interval, Duration::ZERO);
+            } else {
+                let (_, _, before, cache, staged) = original
+                    .iter()
+                    .find(|(scope, k, ..)| *scope == job.scope && *k == kind)
+                    .unwrap();
+                assert_eq!(&format!("{job:?}"), before);
+                assert_eq!(job.cache.as_ptr(), *cache);
+                assert_eq!(job.staged.as_ptr(), *staged);
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_ceiling_reuses_all_seventy_thousand_jobs_in_catalog_order() {
+        let now = Clock::now();
+        let mut state = LiveState::for_app(now);
+        state.account = Some(Actor {
+            id: 101,
+            login: "alice".into(),
+        });
+        catalog(&mut state, 1..=10_000);
+        state.sync_resource_jobs(now);
+        for job in &mut state.resource_jobs {
+            job.warm = true;
+            job.server_interval = Duration::from_secs(job.scope.repository_id);
+        }
+        // Exercise both unchanged ordering (the old remove(0) worst case for
+        // shifting) and reversed ordering (its worst case for linear searches).
+        for reverse in [false, true] {
+            if reverse {
+                state.resource_jobs.reverse();
+            }
+            state.sync_resource_jobs(now);
+            assert_eq!(state.resource_jobs.len(), 70_000);
+            for (job, (id, kind)) in state
+                .resource_jobs
+                .iter()
+                .zip((1..=10_000).flat_map(|id| ResourceKind::ALL.map(|kind| (id, kind))))
+            {
+                assert_eq!((job.scope.repository_id, job.kind), (id, kind));
+                assert!(job.warm);
+                assert_eq!(job.server_interval, Duration::from_secs(id));
+            }
+        }
+    }
+
+    #[test]
+    fn reconciliation_requires_exact_host_account_repository_name_and_kind() {
+        let now = Clock::now();
+        for changed_field in 0..5 {
+            let mut state = LiveState::for_app(now);
+            state.account = Some(Actor {
+                id: 101,
+                login: "alice".into(),
+            });
+            catalog(&mut state, [201]);
+            state.sync_resource_jobs(now);
+            // A single foreign job must not donate its cache to a local stream.
+            state.resource_jobs.truncate(1);
+            let job = &mut state.resource_jobs[0];
+            job.warm = true;
+            match changed_field {
+                0 => job.scope.host = "other.example".into(),
+                1 => job.scope.account_id += 1,
+                2 => job.scope.repository_id += 1,
+                3 => job.scope.repository_name = "org/renamed".into(),
+                4 => job.kind = ResourceKind::Releases,
+                _ => unreachable!(),
+            }
+            state.sync_resource_jobs(now);
+            for job in &state.resource_jobs {
+                assert_eq!(
+                    job.warm,
+                    changed_field == 4 && job.kind == ResourceKind::Releases
+                );
+            }
+        }
+    }
 }

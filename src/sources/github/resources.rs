@@ -192,6 +192,20 @@ pub struct ResourceRecord {
     pub updated_at: Option<String>,
     pub raw: Value,
 }
+impl ResourceRecord {
+    pub(crate) fn birth_time(&self, kind: ResourceKind) -> ResourceResult<Option<String>> {
+        if kind == ResourceKind::Releases {
+            Native {
+                raw: &self.raw,
+                kind,
+                index: 0,
+            }
+            .publication_time()
+        } else {
+            Ok(self.created_at.clone())
+        }
+    }
+}
 /// token must be caller-generated and unique across sessions. Storage uses
 /// baseline and its birth-time eligibility policy; this type does not infer freshness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +302,17 @@ impl Native<'_> {
             }
             _ => Err(self.error(field, "RFC3339 timestamp")),
         }
+    }
+    fn publication_time(&self) -> ResourceResult<Option<String>> {
+        let draft = self
+            .raw
+            .get("draft")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| self.error("/draft", "boolean"))?;
+        let published = self.time("/published_at", false)?;
+        // Release created_at is the associated commit date, not release creation.
+        // Drafts (even with a timestamp) and null publication have no known birth.
+        Ok(if draft { None } else { published })
     }
     // Nested objects require a stable ID when present. Other selected metadata
     // may be absent/null, but present values must have their native JSON type.
@@ -595,13 +620,11 @@ pub fn parse(kind: ResourceKind, body: &[u8]) -> ResourceResult<Vec<ResourceReco
                 }
                 ResourceKind::Releases => {
                     let tag = n.text("/tag_name")?;
-                    for field in ["/draft", "/prerelease"] {
-                        if !raw.pointer(field).is_some_and(Value::is_boolean) {
-                            return Err(n.error(field, "boolean"));
-                        }
+                    if !raw.pointer("/prerelease").is_some_and(Value::is_boolean) {
+                        return Err(n.error("/prerelease", "boolean"));
                     }
                     n.optional("/name", Value::is_string, "string or null")?;
-                    n.time("/published_at", false)?;
+                    n.publication_time()?;
                     (
                         id,
                         tag.into(),

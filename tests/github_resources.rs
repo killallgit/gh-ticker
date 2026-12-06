@@ -196,6 +196,30 @@ fn timestamp_and_same_timestamp_content_changes_both_change_version() {
     }
 }
 #[test]
+fn release_publication_metadata_is_validated_without_relabeling_commit_time() {
+    let mut raw = one(K::Releases);
+    raw["created_at"] = json!("2020-01-01T00:00:00Z");
+    raw["published_at"] = json!("2026-01-01T00:00:01Z");
+    for draft in [false, true] {
+        raw["draft"] = json!(draft);
+        let record = parse_one(K::Releases, raw.clone()).unwrap().remove(0);
+        assert_eq!(record.created_at.as_deref(), Some("2020-01-01T00:00:00Z"));
+        assert_eq!(record.raw, raw);
+        for publication in [json!(null), json!("2026-01-01T00:00:01Z")] {
+            raw["published_at"] = publication;
+            assert!(parse_one(K::Releases, raw.clone()).is_ok());
+        }
+        for invalid in [json!(42), json!("yesterday"), json!("2026-02-30T00:00:00Z")] {
+            raw["published_at"] = invalid;
+            assert!(
+                matches!(parse_one(K::Releases, raw.clone()), Err(ResourceError::Field { field, .. }) if field == "/published_at")
+            );
+        }
+        raw["published_at"] = json!("2026-01-01T00:00:01Z");
+    }
+}
+
+#[test]
 fn branch_versions_only_use_valid_git_sha() {
     let mut v = one(K::Branches);
     let old = parse_one(K::Branches, v.clone()).unwrap()[0]

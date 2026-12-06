@@ -83,6 +83,140 @@ fn receipt() -> ResourceReceipt {
 }
 
 #[test]
+fn release_publication_not_commit_date_controls_first_appearance() {
+    let f = Fixture::new();
+    let mut a = f.open();
+    let mut s = snapshot("release-base", T0, "unused");
+    s.kind = ResourceKind::Releases;
+    s.records.clear();
+    assert!(
+        a.commit_resource_snapshot(&s)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    let raw = json!({"id":42,"tag_name":"v1","draft":false,"prerelease":false,
+        "created_at":"2025-01-01T00:00:00Z","published_at":T1,"author":null});
+    s.token = "release-published".into();
+    s.observed_at = T2.into();
+    s.records = parse(
+        ResourceKind::Releases,
+        &serde_json::to_vec(&json!([raw])).unwrap(),
+    )
+    .unwrap();
+    let committed = a.commit_resource_snapshot(&s).unwrap();
+    assert_eq!(
+        committed.observations.len(),
+        1,
+        "new publication against an old commit"
+    );
+    let o = &committed.observations[0];
+    assert_eq!(o.id, "resource:1");
+    assert_eq!(o.change, ResourceChange::Appeared);
+    assert_eq!(o.observed_at, T2);
+    assert_eq!(o.source_updated_at, None);
+    assert_eq!(o.raw, raw);
+    assert_eq!(
+        s.records[0].created_at.as_deref(),
+        Some("2025-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        a.commit_resource_snapshot(&s).unwrap().observations,
+        committed.observations
+    );
+    s.token = "release-repeat".into();
+    assert!(
+        a.commit_resource_snapshot(&s)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(f.count("resource_observation_history"), 1);
+}
+
+#[test]
+fn release_drafts_null_publication_old_backfill_and_rebaselines_are_explicit() {
+    let f = Fixture::new();
+    let mut a = f.open();
+    let mut s = snapshot("base", T0, "unused");
+    s.kind = ResourceKind::Releases;
+    let mut raw = json!({"id":1,"tag_name":"v1","draft":false,"prerelease":false,
+        "created_at":T2,"published_at":T0});
+    s.records = parse(s.kind, &serde_json::to_vec(&json!([raw])).unwrap()).unwrap();
+    assert!(
+        a.commit_resource_snapshot(&s)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    // An old publication must be quiet even when the commit date looks fresh.
+    raw["id"] = json!(2);
+    for (token, draft, published) in [
+        ("old-publication", false, json!(T0)),
+        ("draft", true, json!(null)),
+        ("draft-with-time", true, json!(T2)),
+        ("null-publication", false, json!(null)),
+    ] {
+        raw["id"] = json!(raw["id"].as_u64().unwrap() + 1);
+        raw["draft"] = json!(draft);
+        raw["published_at"] = published;
+        s.token = token.into();
+        s.observed_at = T1.into();
+        s.records = parse(s.kind, &serde_json::to_vec(&json!([raw])).unwrap()).unwrap();
+        assert!(
+            a.commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty(),
+            "{token}"
+        );
+    }
+    // Known drafts/null-publication releases still support edits and publication.
+    for (index, id) in [4, 6].into_iter().enumerate() {
+        raw["id"] = json!(id);
+        raw["draft"] = json!(index == 0);
+        raw["published_at"] = json!(null);
+        raw["body"] = json!("edited before publication");
+        s.token = format!("edit-{id}");
+        s.records = parse(s.kind, &serde_json::to_vec(&json!([raw])).unwrap()).unwrap();
+        let edit = a.commit_resource_snapshot(&s).unwrap();
+        assert_eq!(edit.observations.len(), 1);
+        assert_eq!(edit.observations[0].change, ResourceChange::Changed);
+        raw["draft"] = json!(false);
+        raw["published_at"] = json!(T2);
+        s.token = format!("publish-{id}");
+        s.observed_at = T2.into();
+        s.records = parse(s.kind, &serde_json::to_vec(&json!([raw])).unwrap()).unwrap();
+        let published = a.commit_resource_snapshot(&s).unwrap();
+        assert_eq!(published.observations.len(), 1);
+        assert_eq!(published.observations[0].change, ResourceChange::Changed);
+        assert_eq!(published.observations[0].raw, raw);
+        assert_eq!(published.observations[0].observed_at, T2);
+        assert_eq!(
+            a.commit_resource_snapshot(&s).unwrap().observations,
+            published.observations
+        );
+    }
+    drop(a);
+    let mut a = f.open();
+    s.baseline = true;
+    for id in [7, 8] {
+        raw["id"] = json!(id);
+        raw["published_at"] = json!("2026-01-01T00:00:03Z");
+        s.token = format!("restart-rebaseline-{id}");
+        s.observed_at = "2026-01-01T00:00:04Z".into();
+        s.records = parse(s.kind, &serde_json::to_vec(&json!([raw])).unwrap()).unwrap();
+        assert!(
+            a.commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+    }
+    assert_eq!(f.count("resource_observation_history"), 4);
+}
+
+#[test]
 fn large_cached_snapshots_keep_only_fingerprints_and_observation_references() {
     let f = Fixture::new();
     let mut a = f.open();
@@ -667,7 +801,99 @@ fn birth_eligibility_uses_full_precision_and_baseline_seeds_new_keys() {
     let mut stale = snapshot("stale", T0, "X");
     stale.kind = ResourceKind::Issues;
     stale.records[0].key = "1".into();
-    assert!(a.commit_resource_snapshot(&stale).is_err());
+    assert!(
+        a.commit_resource_snapshot(&stale)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(f.baseline("stale"), Some(1));
+}
+
+#[test]
+fn clock_rollback_keeps_checkpoint_history_replay_and_birth_eligibility() {
+    let f = Fixture::new();
+    let mut a = f.open();
+    let mut base = snapshot("base", T0, "A");
+    base.kind = ResourceKind::Issues;
+    base.records[0].key = "1".into();
+    a.commit_resource_snapshot(&base).unwrap();
+    let mut changed = base.clone();
+    changed.token = "changed".into();
+    changed.observed_at = "2026-01-01T00:00:02.0005Z".into();
+    changed.records[0].version = "B".into();
+    changed.records[0].updated_at = Some(T1.into());
+    let historical = a.commit_resource_snapshot(&changed).unwrap().observations;
+    assert_eq!(historical.len(), 1);
+    let checkpoint: String = f
+        .db()
+        .query_row(
+            "SELECT last_complete_at FROM resource_stream_checkpoint",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut rollback = changed.clone();
+    rollback.token = "rollback".into();
+    rollback.observed_at = T1.into();
+    rollback.records[0].version = "C".into();
+    assert!(
+        a.commit_resource_snapshot(&rollback)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(f.baseline("rollback"), Some(1));
+    drop(a);
+    let mut a = f.open();
+    assert!(a.commit_resource_snapshot(&rollback).unwrap().replayed);
+    let mut conflict = rollback.clone();
+    conflict.records[0].version = "conflict".into();
+    assert!(a.commit_resource_snapshot(&conflict).is_err());
+    // A second rollback after restart is still quiet, even within the same millisecond.
+    rollback.token = "still-behind".into();
+    rollback.observed_at = "2026-01-01T00:00:02.0004Z".into();
+    rollback.records[0].version = "D".into();
+    assert!(
+        a.commit_resource_snapshot(&rollback)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(f.baseline("still-behind"), Some(1));
+    let retained: String = f
+        .db()
+        .query_row(
+            "SELECT last_complete_at FROM resource_stream_checkpoint",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, checkpoint);
+    assert_eq!(
+        a.commit_resource_snapshot(&changed).unwrap().observations,
+        historical
+    );
+    assert_eq!(f.count("resource_observation_history"), 1);
+    // Recovery must not treat an issue born before the high-water mark as new.
+    rollback.token = "recovered".into();
+    rollback.observed_at = "2026-01-01T00:00:03Z".into();
+    rollback.records[0].key = "2".into();
+    rollback.records[0].created_at = Some(T2.into());
+    assert!(
+        a.commit_resource_snapshot(&rollback)
+            .unwrap()
+            .observations
+            .is_empty()
+    );
+    assert_eq!(f.baseline("recovered"), Some(0));
+    rollback.token = "healthy".into();
+    rollback.observed_at = "2026-01-01T00:00:04Z".into();
+    rollback.records[0].version = "E".into();
+    let healthy = a.commit_resource_snapshot(&rollback).unwrap().observations;
+    assert_eq!(healthy.len(), 1);
+    assert_eq!(healthy[0].observed_at, rollback.observed_at);
+    assert_eq!(healthy[0].source_updated_at, Some(T1.into()));
 }
 
 #[test]
@@ -694,6 +920,9 @@ fn every_nonbranch_kind_uses_birth_eligibility_and_known_versions() {
         changed.observed_at = T2.into();
         changed.records[0].key = "2".into();
         changed.records[0].created_at = Some(T2.into());
+        if kind == ResourceKind::Releases {
+            changed.records[0].raw = json!({"draft":false,"published_at":T2});
+        }
         assert_eq!(
             a.commit_resource_snapshot(&changed).unwrap().observations[0].change,
             ResourceChange::Appeared

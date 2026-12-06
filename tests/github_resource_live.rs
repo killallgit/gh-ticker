@@ -580,7 +580,35 @@ fn explicit_resume_helper_and_long_blocked_recovery_rebaseline() {
         let r = h.target(ResourceKind::Branches);
         let s = h.snapshot(r, response(304, json!(null), &[]));
         assert!(s.baseline);
+        h.ack(&s);
+        h.second += 1;
+        let r = h.target(ResourceKind::Branches);
+        let s = h.snapshot(r, response(200, json!([branch("after-recovery")]), &[]));
+        assert!(!s.baseline);
+        assert_eq!(s.records[0].key, "after-recovery");
     }
+}
+
+#[test]
+fn long_global_wait_rebaselines_even_when_scheduler_is_checked_continuously() {
+    let mut h = Harness::new();
+    h.drain_initial();
+    let r = h.target(ResourceKind::Branches);
+    let s = h.snapshot(r, response(304, json!(null), &[("retry-after", "2000")]));
+    assert!(!s.baseline);
+    h.ack(&s);
+    let blocked_at = h.second;
+    for second in blocked_at + 1..blocked_at + 2000 {
+        h.second = second;
+        assert!(h.next().is_none());
+    }
+    h.second = blocked_at + 2000;
+    let r = h.target(ResourceKind::PullRequests);
+    let s = h.snapshot(r, response(304, json!(null), &[]));
+    assert!(
+        s.baseline,
+        "actual collection interruption must recover quietly"
+    );
 }
 
 #[test]
@@ -633,6 +661,71 @@ fn events_history_supplement_cannot_starve_behind_large_resource_backlog() {
 }
 
 #[test]
+fn continuous_large_backlog_keeps_changed_snapshots_live_across_multiple_rounds() {
+    let mut h = Harness::new();
+    h.state.refresh();
+    h.second += 1;
+    let r = h.next().unwrap();
+    h.finish(r, response(200, json!({"id":101,"login":"alice"}), &[]));
+    h.second += 1;
+    let r = h.next().unwrap();
+    let repos = (1..=165)
+        .map(|id| json!({"id":id,"full_name":format!("org/repo-{id}")}))
+        .collect::<Vec<_>>();
+    h.finish(r, response(200, json!(repos), &[]));
+    h.second += 1;
+    let mut rounds = BTreeMap::new();
+    let mut branches = BTreeMap::new();
+    let mut changed = 0;
+    for _ in 0..3500 {
+        let r = h
+            .next()
+            .expect("continuous dispatch despite resource backlog");
+        if let Some((scope, kind)) = r.resource_context() {
+            let index = ResourceKind::ALL.iter().position(|k| *k == kind).unwrap();
+            let round = rounds.entry((scope.repository_id, index)).or_insert(0);
+            let body = if kind == ResourceKind::Branches {
+                json!([{"name":"main","commit":{"sha":format!("{:040x}", *round + 1)}}])
+            } else {
+                empty(kind)
+            };
+            let s = h.snapshot(r, response(200, body, &[]));
+            assert_eq!(
+                s.baseline,
+                *round == 0,
+                "repo {} {kind:?} round {round}",
+                scope.repository_id
+            );
+            if kind == ResourceKind::Branches {
+                assert_eq!(s.records.len(), 1);
+                assert_eq!(s.records[0].key, "main");
+                if let Some((previous, finished)) = branches.insert(
+                    scope.repository_id,
+                    (s.records[0].version.clone(), h.second),
+                ) {
+                    assert!(h.second - finished > 60 + 900);
+                    assert_ne!(s.records[0].version, previous);
+                    assert!(!s.baseline, "changed branch must not become quiet backfill");
+                    changed += 1;
+                }
+            }
+            h.ack(&s);
+            *round += 1;
+        } else {
+            assert!(r.is_event_feed());
+            h.finish(r, response(200, json!([]), &[]));
+        }
+        h.second += 1;
+        if rounds.len() == 165 * 7 && rounds.values().all(|round| *round >= 3) {
+            break;
+        }
+    }
+    assert_eq!(rounds.len(), 165 * 7);
+    assert!(rounds.values().all(|round| *round >= 3));
+    assert_eq!(changed, 165 * 2);
+}
+
+#[test]
 fn durable_storage_retry_reuses_snapshot_token_and_unchanged_refresh_emits_nothing() {
     use gh_ticker::event_archive::EventArchive;
     let mut h = Harness::new();
@@ -676,6 +769,88 @@ fn durable_storage_retry_reuses_snapshot_token_and_unchanged_refresh_emits_nothi
     assert!(h.feed.events.is_empty());
     drop(archive);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn late_durable_ack_rebaselines_next_sample_then_new_changes_are_live() {
+    use gh_ticker::event_archive::EventArchive;
+
+    for delay in [0, 900, 901, 2000] {
+        let mut h = Harness::new();
+        let r = h.target(ResourceKind::Branches);
+        let path =
+            std::env::temp_dir().join(format!("late-resource-ack-{}.sqlite3", r.request_key()));
+        let mut archive = EventArchive::open(&path).unwrap();
+        let s = h.snapshot(r, response(200, json!([branch("main")]), &[("etag", "v1")]));
+        assert!(s.baseline);
+        assert!(
+            archive
+                .commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        h.ack(&s);
+        h.second += 1;
+
+        // A completed live sample remains durable-but-unacknowledged while storage stalls.
+        let r = h.target(ResourceKind::Branches);
+        let s = h.snapshot(r, response(304, json!(null), &[]));
+        assert!(!s.baseline);
+        h.second += delay;
+        assert!(
+            h.next().is_none(),
+            "storage still owns the durable snapshot"
+        );
+        assert!(
+            archive
+                .commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        h.ack(&s);
+        h.second += 1;
+
+        let r = h.target(ResourceKind::Branches);
+        assert_eq!(r.etag.as_deref(), Some("v1"));
+        let s = h.snapshot(
+            r,
+            response(
+                200,
+                json!([branch("main"), branch("during-storage")]),
+                &[("etag", "v2")],
+            ),
+        );
+        assert_eq!(s.baseline, delay > 900, "storage delay {delay}s");
+        let committed = archive.commit_resource_snapshot(&s).unwrap();
+        assert_eq!(committed.observations.is_empty(), delay > 900);
+        h.ack(&s);
+        h.second += 1;
+
+        // Rebase must install the fresh sample, not replay the cached pre-outage inventory.
+        let r = h.target(ResourceKind::Branches);
+        assert_eq!(r.etag.as_deref(), Some("v2"));
+        let s = h.snapshot(
+            r,
+            response(
+                200,
+                json!([
+                    branch("main"),
+                    branch("during-storage"),
+                    branch("after-recovery")
+                ]),
+                &[],
+            ),
+        );
+        assert!(!s.baseline);
+        let committed = archive.commit_resource_snapshot(&s).unwrap();
+        assert_eq!(committed.observations.len(), 1);
+        assert_eq!(committed.observations[0].key, "after-recovery");
+        h.ack(&s);
+        drop(archive);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
@@ -1244,4 +1419,90 @@ fn conditional_branch_link_transitions_replace_cached_pagination_and_etags() {
     let s = h.snapshot(r, response(304, json!(null), &[]));
     assert_eq!(s.records.len(), 2);
     h.ack(&s);
+}
+
+#[test]
+fn discovery_refresh_reuses_all_exact_stream_caches_and_drops_lost_scopes() {
+    fn rediscover(h: &mut Harness, repositories: Value) {
+        h.state.refresh();
+        h.second += 1;
+        let r = h.next().unwrap();
+        assert_eq!(r.endpoint, "/user");
+        h.finish(r, response(200, json!({"id":101,"login":"alice"}), &[]));
+        h.second += 1;
+        let r = h.next().unwrap();
+        assert!(r.endpoint.starts_with("/user/repos?"));
+        h.finish(r, response(200, repositories, &[]));
+        h.second += 1;
+    }
+
+    let mut h = Harness::new();
+    rediscover(
+        &mut h,
+        json!([
+            {"id":203,"full_name":"org/lost"},
+            {"id":201,"full_name":"org/repo"},
+            {"id":202,"full_name":"org/old-name"}
+        ]),
+    );
+    for id in 201..=203 {
+        for kind in ResourceKind::ALL {
+            let r = h.next().unwrap();
+            assert_eq!(r.repository_id(), Some(id));
+            assert_eq!(r.resource_context().unwrap().1, kind);
+            let etag = format!("{id}-{kind:?}");
+            let s = h.snapshot(r, response(200, empty(kind), &[("etag", &etag)]));
+            assert!(s.baseline);
+            h.ack(&s);
+            h.second += 1;
+        }
+    }
+    rediscover(
+        &mut h,
+        json!([
+            {"id":204,"full_name":"org/new"},
+            {"id":202,"full_name":"org/renamed"},
+            {"id":201,"full_name":"org/repo"}
+        ]),
+    );
+    // All retained streams are due; ties among fresh streams retain catalog/kind order.
+    h.second = 100;
+    for id in 201..=204 {
+        if id == 203 {
+            continue;
+        }
+        for kind in ResourceKind::ALL {
+            let r = h.next().unwrap();
+            assert_eq!(r.repository_id(), Some(id));
+            let (scope, actual) = r.resource_context().unwrap();
+            assert_eq!(actual, kind);
+            assert_eq!(scope.account_id, 101);
+            assert_eq!(scope.host, "github.com");
+            if id == 202 {
+                assert_eq!(scope.repository_name, "org/renamed");
+            }
+            let reply = if id == 201 {
+                assert_eq!(r.etag, Some(format!("{id}-{kind:?}")));
+                response(304, json!(null), &[])
+            } else {
+                assert_eq!(r.etag, None);
+                response(200, empty(kind), &[])
+            };
+            let s = h.snapshot(r, reply);
+            assert_eq!(s.baseline, id != 201);
+            h.ack(&s);
+            h.second += 1;
+        }
+    }
+    rediscover(&mut h, json!([{"id":203,"full_name":"org/lost"}]));
+    for kind in ResourceKind::ALL {
+        let r = h.next().unwrap();
+        assert_eq!(r.repository_id(), Some(203));
+        assert_eq!(r.resource_context().unwrap().1, kind);
+        assert_eq!(r.etag, None);
+        let s = h.snapshot(r, response(200, empty(kind), &[]));
+        assert!(s.baseline);
+        h.ack(&s);
+        h.second += 1;
+    }
 }
