@@ -74,7 +74,7 @@ fn drilldown_combines_facets_and_does_not_mutate_settings() {
     let entries: Vec<_> = data
         .visible(&filters, "fix-session")
         .into_iter()
-        .filter(|item| drill.matches(&item.event))
+        .filter(|item| drill.matches_activity(&item.event))
         .collect();
     assert_eq!(entries.len(), 1);
     let mut hidden = filters.clone();
@@ -82,7 +82,7 @@ fn drilldown_combines_facets_and_does_not_mutate_settings() {
     assert!(
         data.visible(&hidden, "")
             .into_iter()
-            .all(|item| !drill.matches(&item.event))
+            .all(|item| !drill.matches_activity(&item.event))
     );
     assert_eq!(filters, Filters::default());
 }

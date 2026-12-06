@@ -1,0 +1,17 @@
+[
+  {
+    "name": "main",
+    "commit": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "protected": true,
+    "unknown": "retained"
+  },
+  {
+    "name": "feature/a",
+    "commit": {
+      "sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    },
+    "protected": false
+  }
+]

@@ -17,6 +17,13 @@ tasks:
     cmds:
       - cargo run --locked -- {{.CLI_ARGS}}
 
+  dev:gallery:
+    # Opt-in native capture: GH_TICKER_GALLERY_CAPTURE=/tmp/gallery.ppm task dev:gallery
+    # Saves top + gallery.bottom.ppm, then exits; unset means interactive, no writes.
+    desc: Launch debug component gallery (memory only; no profile, archive, tray or API)
+    cmds:
+      - cargo run --locked --offline -- --gallery
+
   dev:mock:
     desc: Launch offline mocks with a separate saved settings profile
     cmds:

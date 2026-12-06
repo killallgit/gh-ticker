@@ -3,15 +3,49 @@
 mod app;
 mod tray;
 
-use app::{App, BAR_HEIGHT};
+use app::App;
 use gh_ticker::event_archive::EventArchive;
 use gh_ticker::preferences::{Preferences, Store};
 use gh_ticker::window_layout;
+use gh_ticker::window_layout::COLLAPSED_HEIGHT;
 use iced::{Point, Size, window};
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchMode {
+    App { mock: bool },
+    Gallery,
+}
+
+fn launch_mode(arguments: impl IntoIterator<Item = impl AsRef<str>>) -> LaunchMode {
+    let mut mock = false;
+    for argument in arguments {
+        match argument.as_ref() {
+            "--gallery" => return LaunchMode::Gallery,
+            "--mock" => mock = true,
+            _ => {}
+        }
+    }
+    LaunchMode::App { mock }
+}
+
 fn main() -> iced::Result {
-    let mock_mode = std::env::args().any(|argument| argument == "--mock");
+    // Route before touching profiles, archives, services, or tray state.
+    let mock_mode = match launch_mode(std::env::args().skip(1)) {
+        LaunchMode::Gallery => {
+            #[cfg(debug_assertions)]
+            return app::run_gallery();
+            #[cfg(not(debug_assertions))]
+            {
+                eprintln!(
+                    "The --gallery flag is only available in debug builds. \
+                     Run `cargo run --locked --offline -- --gallery` from the source checkout."
+                );
+                std::process::exit(2);
+            }
+        }
+        LaunchMode::App { mock } => mock,
+    };
     let profile = if mock_mode {
         Store::for_mock()
     } else {
@@ -50,7 +84,7 @@ fn main() -> iced::Result {
     let size = App::initial_size(&preferences);
     let collapsed = preferences.collapsed;
     let min_height = if collapsed {
-        BAR_HEIGHT
+        COLLAPSED_HEIGHT
     } else {
         window_layout::Surface::Stream.min_height()
     };
@@ -69,7 +103,7 @@ fn main() -> iced::Result {
                 max_size: Some(Size::new(
                     window_layout::MAX_WIDTH,
                     if collapsed {
-                        BAR_HEIGHT
+                        COLLAPSED_HEIGHT
                     } else {
                         window_layout::MAX_HEIGHT
                     },
@@ -90,4 +124,33 @@ fn main() -> iced::Result {
     .theme(|app: &App, _| app::theme(app))
     .subscription(App::subscription)
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_routes_before_normal_or_mock_startup() {
+        for arguments in [
+            vec!["--gallery"],
+            vec!["--mock", "--gallery"],
+            vec!["--gallery", "--mock"],
+        ] {
+            assert_eq!(launch_mode(arguments), LaunchMode::Gallery);
+        }
+    }
+
+    #[test]
+    fn ordinary_launch_keeps_existing_mock_behavior() {
+        assert_eq!(
+            launch_mode(Vec::<String>::new()),
+            LaunchMode::App { mock: false }
+        );
+        assert_eq!(launch_mode(["--mock"]), LaunchMode::App { mock: true });
+        assert_eq!(
+            launch_mode(["--gallery-check"]),
+            LaunchMode::App { mock: false }
+        );
+    }
 }

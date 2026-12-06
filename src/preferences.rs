@@ -241,6 +241,277 @@ mod tests {
     }
 
     #[test]
+    fn legacy_subscription_migration_round_trips_without_deleting_settings_or_history() {
+        use crate::{event_archive::EventArchive, sources::github::Repository};
+
+        let store = store();
+        let history_path = store.path.with_extension("sqlite3");
+        let raw = serde_json::json!({
+            "id": "legacy-history", "type": "PushEvent",
+            "actor": {"id": 101, "login": "octocat"},
+            "repo": {"id": 201, "name": "sample-org/hidden"},
+            "created_at": "2026-01-01T00:00:00Z", "payload": {}
+        });
+        {
+            let mut archive = EventArchive::open(&history_path).unwrap();
+            archive
+                .append("github", "live", std::slice::from_ref(&raw))
+                .unwrap();
+            assert_eq!(archive.github_page(None, 10).unwrap().events.len(), 1);
+        }
+        let history_before = fs::read(&history_path).unwrap();
+        let legacy = serde_json::json!({
+            "position": [-320.0, 84.5], "collapsed": true,
+            "live_github": false, "activity_enabled": false,
+            "expanded_repositories": [201], "expanded_owners": ["sample-org"],
+            "subscriptions": {
+                "tab": "Types", "type_query": "Push",
+                "repository_query": "", "people_query": ""
+            },
+            "window": {"width": 560.0, "height": 360.0},
+            "github": {
+                "hidden_repositories": [201],
+                "owner_selections": {"sample-org": [202]},
+                "hidden_types": ["PushEvent"], "hidden_actors": [101],
+                "repository_types": {
+                    "202": {"default_enabled": false, "exceptions": ["IssuesEvent"]}
+                }
+            }
+        });
+        fs::write(&store.path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let repositories = [
+            Repository {
+                id: 201,
+                full_name: "sample-org/hidden".into(),
+            },
+            Repository {
+                id: 202,
+                full_name: "sample-org/selected".into(),
+            },
+            Repository {
+                id: 203,
+                full_name: "sample-org/excluded".into(),
+            },
+            Repository {
+                id: 204,
+                full_name: "other/included".into(),
+            },
+        ];
+        let mut migrated = store.load().unwrap();
+        for (repository, included) in repositories.iter().zip([false, true, false, true]) {
+            assert!(
+                migrated
+                    .github
+                    .repository_participating(repository.id, &repository.full_name)
+            );
+            assert_eq!(
+                migrated
+                    .github
+                    .repository_allowed(repository.id, &repository.full_name),
+                included
+            );
+            assert_eq!(
+                migrated
+                    .github
+                    .repository_watched(repository.id, &repository.full_name),
+                included
+            );
+        }
+        assert!(migrated.github.reconcile_repositories(&repositories));
+        assert!(!migrated.github.reconcile_repositories(&repositories));
+        store.save(&migrated).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        for (key, value) in legacy.as_object().unwrap() {
+            if key != "github" {
+                assert_eq!(&saved[key], value, "legacy preference {key}");
+            }
+        }
+        for (key, value) in legacy["github"].as_object().unwrap() {
+            assert_eq!(&saved["github"][key], value, "legacy filter {key}");
+        }
+        assert_eq!(
+            saved["github"]["repository_watch_overrides"],
+            serde_json::json!({
+                "201": false, "202": true, "203": false, "204": true
+            })
+        );
+        let mut restarted = Store {
+            path: store.path.clone(),
+        }
+        .load()
+        .unwrap();
+        assert_eq!(restarted, migrated);
+        for (repository, included) in repositories.iter().zip([false, true, false, true]) {
+            assert!(
+                restarted
+                    .github
+                    .repository_participating(repository.id, &repository.full_name)
+            );
+            assert_eq!(
+                restarted
+                    .github
+                    .repository_allowed(repository.id, &repository.full_name),
+                included
+            );
+            assert_eq!(
+                restarted
+                    .github
+                    .repository_watched(repository.id, &repository.full_name),
+                included
+            );
+        }
+        assert!(!restarted.github.owner_watched("SAMPLE-ORG"));
+        let discovered = Repository {
+            id: 205,
+            full_name: "sample-org/future".into(),
+        };
+        assert!(restarted.github.reconcile_repositories(&[discovered]));
+        assert!(
+            !restarted
+                .github
+                .repository_watched(205, "sample-org/future")
+        );
+        restarted.github.reset_display();
+        assert!(
+            restarted
+                .github
+                .repository_allowed(201, "sample-org/hidden")
+        );
+        assert!(
+            !restarted
+                .github
+                .repository_watched(201, "sample-org/hidden")
+        );
+        assert!(
+            !restarted
+                .github
+                .repository_watched(203, "sample-org/excluded")
+        );
+        assert!(
+            !restarted
+                .github
+                .repository_watched(205, "sample-org/future")
+        );
+        assert!(
+            restarted
+                .github
+                .repository_watched(202, "sample-org/selected")
+        );
+        store.save(&restarted).unwrap();
+        assert_eq!(fs::read(&history_path).unwrap(), history_before);
+        {
+            let mut archive = EventArchive::open(&history_path).unwrap();
+            assert_eq!(
+                archive.recent("github", "live", 10).unwrap(),
+                vec![raw.clone()]
+            );
+            let page = archive.github_page(None, 10).unwrap();
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(page.events[0].raw(), &raw);
+        }
+        fs::remove_file(history_path).unwrap();
+        fs::remove_file(store.path).unwrap();
+    }
+
+    #[test]
+    fn subscription_state_disk_restart_preserves_independent_choices_and_discovery_baselines() {
+        use crate::sources::github::Repository;
+
+        let store = store();
+        let mut preferences = Preferences::default();
+        let filters = &mut preferences.github;
+        filters.set_repository(201, false);
+        filters.set_repository_watched(201, true);
+        filters.set_repository_participating(201, false);
+        filters.set_repository_watched(202, false);
+        filters.set_owner_watched("Quiet-Org", false);
+        filters.set_owner_watched("Paused-Org", true);
+        filters.set_owner_participating("Paused-Org", false);
+        store.save(&preferences).unwrap();
+
+        let mut restarted = Store {
+            path: store.path.clone(),
+        }
+        .load()
+        .unwrap();
+        assert_eq!(restarted, preferences);
+        let filters = &mut restarted.github;
+        assert!(!filters.repository_participating(201, "other/hidden"));
+        assert!(!filters.repository_watched(201, "other/hidden"));
+        assert!(!filters.repository_enabled(201));
+        assert!(filters.repository_allowed(202, "other/shown"));
+        assert!(!filters.repository_watched(202, "other/shown"));
+        assert!(!filters.owner_watched("quiet-org"));
+        assert!(filters.owner_watched("paused-org"));
+        assert!(!filters.owner_participating("paused-org"));
+        let discovered = [
+            Repository {
+                id: 203,
+                full_name: "quiet-org/new".into(),
+            },
+            Repository {
+                id: 204,
+                full_name: "paused-org/new".into(),
+            },
+        ];
+        assert!(filters.reconcile_repositories(&discovered));
+        assert!(filters.repository_allowed(203, "quiet-org/new"));
+        assert!(!filters.repository_watched(203, "quiet-org/new"));
+        assert!(!filters.repository_participating(204, "paused-org/new"));
+        store.save(&restarted).unwrap();
+
+        let mut restarted = Store {
+            path: store.path.clone(),
+        }
+        .load()
+        .unwrap();
+        let serialized = serde_json::to_value(&restarted.github).unwrap();
+        assert_eq!(
+            serialized["disabled_repositories"],
+            serde_json::json!([201, 204])
+        );
+        assert_eq!(serialized["repository_watch_overrides"]["204"], true);
+        let filters = &mut restarted.github;
+        filters.set_owner_participating("paused-org", true);
+        assert!(!filters.repository_participating(204, "paused-org/new"));
+        filters.set_repository_participating(204, true);
+        assert!(filters.repository_watched(204, "paused-org/new"));
+        filters.set_repository_participating(201, true);
+        assert!(filters.repository_watched(201, "other/hidden"));
+        assert!(!filters.repository_allowed(201, "other/hidden"));
+        filters.set_repository_participating(202, false);
+        filters.set_repository_participating(202, true);
+        assert!(!filters.repository_watched(202, "other/shown"));
+        fs::remove_file(store.path).unwrap();
+    }
+
+    #[test]
+    fn failed_subscription_state_write_preserves_previous_file_byte_for_byte() {
+        let store = store();
+        let mut preferences = Preferences::default();
+        preferences.github.set_repository(201, false);
+        preferences.github.set_repository_watched(201, true);
+        preferences.github.set_repository_participating(201, false);
+        preferences.github.set_owner_watched("sample-org", false);
+        store.save(&preferences).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let temporary = store
+            .path
+            .with_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir(&temporary).unwrap();
+        let mut updated = preferences.clone();
+        updated.github.set_repository_watched(201, false);
+        updated.github.set_repository_participating(201, true);
+        updated.github.set_owner_watched("sample-org", true);
+        assert!(store.save(&updated).is_err());
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        assert_eq!(store.load().unwrap(), preferences);
+        fs::remove_dir(temporary).unwrap();
+        fs::remove_file(store.path).unwrap();
+    }
+
+    #[test]
     fn malformed_file_is_reported_not_silently_overwritten() {
         let store = store();
         fs::write(&store.path, "not json").unwrap();

@@ -1,0 +1,15 @@
+[
+  {
+    "id": 42,
+    "tag_name": "v1.0",
+    "name": null,
+    "body": "Public synthetic release",
+    "draft": false,
+    "prerelease": false,
+    "created_at": "2026-12-01T00:00:00Z",
+    "published_at": "2026-12-02T00:00:00Z",
+    "unknown": {
+      "keep": true
+    }
+  }
+]

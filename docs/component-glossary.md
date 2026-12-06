@@ -1,76 +1,64 @@
 # Component glossary and shared language
 
-This is our **ubiquitous language**: one agreed meaning per term. For the interface, it also describes the **UI anatomy**. A design system additionally covers visual tokens, component states and interaction rules; see [DESIGN.md](../DESIGN.md).
+Use these terms for the current worktree's implemented UI. Product contracts live in [PRODUCT.md](../PRODUCT.md); visual rules live in [DESIGN.md](../DESIGN.md). The former separate Controls window and planned-redesign descriptions are superseded.
 
-## Current implementation
+## UI anatomy
 
-The table below describes the existing build. Planned sections later in this document describe the agreed redesign, not shipped behavior; see [PRODUCT.md](../PRODUCT.md) and [DESIGN.md](../DESIGN.md) for its full scope.
-
-| Term | Shared meaning | Code home |
+| Term | Meaning | Code home |
 | --- | --- | --- |
-| Overlay | The whole always-on-top desktop window, expanded or collapsed. | `App::view` |
-| Drag bar | The narrow top strip used to move the expanded overlay; ends with Collapse. | `drag_bar` in `App::view` |
-| Activity feed | The main view: feed toolbar, event/group rows, and empty state. “Ticker” describes the product, not another component. | `activity_feed`, GitHub `Feed` |
-| Feed toolbar | Filter SVG button left of Feed search opens Controls on Filters; padded search, right-aligned text tabs, view facets and history pager stay above scrolling rows with a bottom gap. | `feed_toolbar` in `activity_feed` |
-| History pager | Page indicator plus Newer/Older controls. Each page has up to 100 unique archived events, not receipts. Live arrivals update page 1 only; filters/grouping apply to the loaded page. | `History`, `HistoryCursor`, `EventArchive::github_page` |
-| Grouping tabs | All events / By repo / By type / By person. Change presentation, not subscriptions. Selecting a group creates a view facet. | `grouping_tabs`, `Grouping` |
-| View facets / drill-down | Temporary repository, event-type or actor constraints on the feed. Search is a separate view constraint. They never enable excluded subscriptions. | `view_facets`, `Drilldown` |
-| Event row | Blue authored canonical-metaphor SVG icon (hover exactly `Kind - action` slug), primary title, secondary repository, right-aligned local time (today: 12h AM/PM; yesterday; N days ago). Time hover shows exact source timestamp and origin. PR `synchronize` says “push commits” with a push icon; source kind/action tooltip stays unchanged. Never infer a PR from a branch push. No click action or unread status. | `Entry`, `FeedEvent` |
-| Group row | A selectable aggregate with count and latest event time. Unlike an event row, it is interactive. | `groups`, `GroupKey` |
-| Status footer | Count/source status, replaced during enforced waits by a next-attempt countdown or honest unknown-timing text; error access plus Fit, settings cog and resize grip. Error status opens the independent Debug window. | `status_footer`, `footer_label`, `LiveState::waiting_status` |
-| Collapsed bar | A draggable, single-line latest-visible-event title with Expand and settings cog. Current filters apply; paused/empty/offline states remain explicit. Budget waiting text sits beside the name; the native window title also names the event. | `status_footer(true)`, `collapsed_event_label`, `App::title` |
-| Controls window | Independent normal native window, default 840×640px with a 640px minimum. Filter and cog buttons reuse one window ID and select shared Filters / Settings top tabs. Native X closes only Controls; opening/closing never changes ticker content, collapse state or geometry. | `settings_window` |
-| Settings tab | App-only master activity, source, polling, authentication, errors, Sounds, Open Debug, geometry and Quit controls within Controls. | `controls_view`, `application_settings` |
-| Filters tab / Subscriptions | Repositories / Event types / People tables within Controls, with only Name, count and checkbox; no redundant On/Off labels. Owner mixed selections retain selected/total counts. | `SubscriptionTab`, `Preferences.subscriptions` |
-| Controls geometry | Persisted `settings_window` is actual independent Controls geometry, distinct from ticker geometry. Visibility is not saved. | `settings_window` |
-| Debug window | Independent native window opened by Settings Open Debug or error footer; native X closes only Debug. Status plus latest 100 bounded request-metadata records: endpoint, HTTP code, ETag, rate/backoff/blocked state. No tokens or bodies. | `debug_view`, `LiveState::debug_summary` |
-| Sounds | Opt-in Settings controls, default off, All Events / Per Event Type with local-file Browse/Preview/Clear. Preview works while disabled; disable aborts. Silent unassigned types, 30-second clips, preference paths, eight-item queue coalescing duplicate paths per batch. Automatic sound only for accepted LIVE new unique database IDs passing persistent filters, not view facets; never history, duplicates, stale replies or malformed batches. | `SoundPreferences`, `sound_settings`, `sound.rs` |
-| Empty state | Centered on both axes at natural height; measured for Fit. | `activity_feed` |
-| Live arrival | Single authored 700ms expansion pushes old rows down; subtle shimmer on up to five new visible IDs. Never startup/history loads or older pinned pages; frame subscription only while animating, Fit after completion. | `activity_feed` |
-| Subscription filters | Persistent owner/repository/type/actor rules. Owner/repo exclusions also affect polling; type/actor rules filter display only. Distinct from view facets. | `subscription_filters`, GitHub `Filters` |
-| Repository tree | Owner → repository → event-type hierarchy. Expansion and selection are independent. | `owner_tree_row`, `repository_tree_row` |
-| Actor | The source identity that performed an event; may be the user, a teammate, another person or a bot. “People” is the current UI tab label, not a promise of account-wide subscriptions. | `Actor` |
-| Source | The provider of the event, currently GitHub. `gh` is its transport/authentication client, not a second source. | `sources/github` |
-| Event | A source record identified by the provider's event ID. The feed deduplicates these IDs. Keep the original source-specific JSON shape. | `FeedEvent` |
-| Receipt | One received payload, with local receipt ID, receive time, source and origin. Receiving the same event again creates another receipt. Source creation time and local receive time are different. | SQLite `event_receipts` |
-| Event archive | Durable, append-only SQLite receipts. Not the bounded in-memory feed, a notification inbox, or a log reset on startup. | `EventArchive` |
+| Overlay / ticker window | Always-on-top primary native window hosting Activity, Filters or Settings, expanded or collapsed. | `App::view`, `ticker_view` |
+| Drag bar | Flush full-width 28px top strip, no outer/internal margin; Collapse has a 28×28px hit target. | `ticker_view` |
+| Activity feed | Passive event rows and empty/paused state. No grouping buttons or visible history pager. | `activity_feed` |
+| Context header | One common contextual search, Filters/Settings navigation and configuration-only Back to activity; Activity may also show a discovery notice. | `context_header` |
+| Contextual search | Activity narrows loaded events; Filters narrows its selected category; Settings highlights/scrolls without hiding controls. Queries restore separately across switches. | `components::search`, `settings_search` |
+| Settings search feedback | Matching rows remain visible and highlighted; first match scrolls into view. No matching settings reports zero matches; Clear removes marks. Source/Sound mode changes invalidate matching layout. | `settings_search`, `context_header` |
+| Inline configuration | Filters and Settings replace the feed in the same primary window; Back restores ticker dimensions. No production Controls window. | `Page`, `controls_page`, `context_header` |
+| Configuration geometry | Independently saved 840×640 default / 640×400 minimum dimensions in `settings_window`; clamped to API-reported monitor dimensions, not a verified work area. | `configuration_size`, `Preferences.settings_window` |
+| Status footer | Leftmost Error opens Debug; optional budget waiting text, settings cog and expanded resize grip. No Fit, counts or ordinary GitHub/source label. | `status_footer` |
+| Collapsed bar | 44px total native height; clipped latest-visible-event name plus budget wait, Expand and cog. Preserves active view; native title also names the event. | `status_footer(true)`, `collapsed_event_label` |
+| Activity row | Non-clickable source-kind SVG, title, repository and local time including seconds/day labels. Resources explicitly say Observed; legacy Events use occurrence time. Hover preserves kind/action, timestamp and origin. No unread state. | `Entry`, `ActivityRecord` |
+| Live arrival | One row/sec, 900ms expansion/shimmer; pending cross-repository rows merge by activity sort time independently of view filters. Effects use exact committed observation IDs; no baseline/replay/startup/history/stale or supplementary Events effects. Automatic fit grows during reveal and delays shrinking. | `arrival`, `activity_feed` |
+| Empty state | Naturally sized, centered no-activity/reset or paused/resume content. No manual Fit control. | `activity_feed` |
+| Filters / Subscriptions | Repositories, Event types and People categories with independent queries; persistent app-local participation/display/watch choices. | `SubscriptionTab`, `Preferences.subscriptions` |
+| Repository tree | Owner → repository → event-type hierarchy; expansion and selection are separate. Owner controls apply owner-wide even during search. | `owner_tree_row`, `repository_tree_row` |
+| Display check | Compact check icon: shown/filtered out, not enabled/disabled. Off stays interactive. Show can start watching an enabled repository; hide preserves watching. | `subscription_control::check` |
+| Watch eye | Right-edge open/closed eye for app-local background collection; unwatched remains operable. Not GitHub's watch setting. | `subscription_control::eye` |
+| Actions menu | Keyboard-reachable Actions button opens individually focus-wrapped vertical actions. Category/query scopes bulk display actions; repository actions also include Unwatch, Enable/Disable and Show disabled. | `subscription_actions`, `FilterAction` |
+| Inline notice | Shared nonmodal sentence with optional action and dismiss control. Budget waiting is not a notice/modal. | `inline_notice` |
+| Discovery notice | First eligible later discovery below Activity search; + starts watching only when unwatched, × dismisses with no preference changes. First complete catalog is silent. | `DiscoveryNotices`, `context_header` |
+| Settings | Master activity, source, polling, authentication, Refresh, errors, Sounds, Debug, reset and Quit; centered 760px-max grouped column. | `application_settings` |
+| Debug window | Independent native window; bounded recent request metadata, never tokens/bodies. Native independence is checked directly, not inferred from requested size. | `debug_view`, `LiveState::debug_summary` |
+| Sounds | Opt-in/off by default, All Events / Per Event Type; file Browse/Preview/Clear, silent unassigned types. Only fresh accepted LIVE observations with exact post-commit IDs passing persistent filters sound automatically. | `SoundPreferences`, `sound_settings`, `sound.rs` |
+| Component gallery | Separate debug-only memory host using production search, table header/selection row, check/eye, notices and standard buttons. Launch with task dev:gallery; no everyday entry point. | `gallery`, `components` |
 
-## Planned inline configuration (not yet implemented)
+## Subscription and collection terms
 
-Tracked by `gh-ticker-7rs.9`: Filters and Settings replace the feed inside the main window. A small **Back to activity** control sits at the top. Configuration temporarily enlarges that same window; returning restores the prior ticker dimensions without overwriting saved ticker geometry. Enabled background polling, archiving and optional sounds continue. Collapsing from Filters/Settings shows the normal collapsed bar; expanding returns to the same configuration view. Back to activity restores the prior ticker dimensions. Startup still resets to the expanded activity feed. Configuration defaults to 840×640 logical pixels, fitted to the current screen's available area. User configuration resizing is remembered independently of ticker sizing, despite sharing one native window. Collapse/expand restores the active view's dimensions. Menu-bar Settings selects inline Settings and expands if collapsed; Show activity selects the feed, expands if collapsed and restores ticker dimensions. Neither action changes subscriptions or collection state. This supersedes the separate Controls-window direction for the planned redesign, not the current implementation described above.
-
-## Planned contextual search (not yet implemented)
-
-Tracked by `gh-ticker-7rs.14`: one consistently positioned search bar stays at the top across Activity, Filters and Settings. Activity search narrows events; Filters search narrows subscription items; Settings search highlights matching settings. Contextual labels/placeholders explain the active scope. Search does not change enabled/watch state. Each main view remembers its own query when switching views; text is not carried into unrelated contexts. This does not change the Activity startup-search reset or establish new restart persistence. Settings search keeps all controls visible, highlights matches and scrolls to the first match without changing values; clearing search removes highlights. Filters search applies to the selected category—Repositories, Event types or People—with a separate remembered query for each. Bulk actions follow the active category/search scope; watching actions remain repository-specific.
-
-## Planned component gallery (not yet implemented)
-
-Tracked by `gh-ticker-7rs.11`: a development-only, separate native window opened through a dedicated launch command. It demonstrates production tables, search inputs, buttons and their interaction states using shared production components. It adds no everyday Settings or menu control.
-
-## Planned subscription language (not yet implemented)
-
-These terms describe the redesign tracked by `gh-ticker-7rs`, not the current controls above. Watch, enabled and shown are separate concepts; do not use them interchangeably.
-
-| Term | Planned meaning |
+| Term | Meaning |
 | --- | --- |
-| Watch / unwatched | Background repository polling and storage of newly received activity. Open, bright eye means watching; closed, dim eye means unwatched. Unwatched rows also use reduced opacity while retaining readable text. Turning watch off never deletes history. |
-| Enabled / disabled | Persistent participation gate, distinct from watching and temporary filtering. Disabling a repository stops polling, hides its activity and removes its row from the normal repository list without deleting history. Show disabled reveals the row for re-enabling; revealing alone changes no enabled/watch state. Disabling preserves the saved watch preference. Re-enabling restores it: previously watched repositories resume polling; previously unwatched repositories remain idle, subject to parent/master gates. Persistent Enable/Disable actions live in the subscription actions menu, not the display toggle. |
-| Shown / filtered out | Whether activity is currently visible after applicable display filters. The compact check-icon toggle is checked for shown and unchecked for filtered out. Unchecking leaves watching unchanged; checking an enabled unwatched repository also starts watching. Use an icon with on/off opacity treatment, not a traditional boxed checkbox widget, to fit narrow rows. Off remains interactive; preserve keyboard access, accessible checked state and discernible focus. Visual toggle-off must not be called repository disabled. |
-| Person / event-type filters | Display-only for this redesign. Repository/org watching determines polling; filtering actors or types does not reduce requests or prevent raw receipt storage. No person/type watch controls or new collectors are introduced (`gh-ticker-7rs.5`). |
-| Subscription actions menu | One dropdown for bulk actions and Show disabled, avoiding a row of permanent buttons. Hide all / Unwatch all become Hide matches / Unwatch matches during repository search and affect matching repositories only. |
-| Inline notice | Reusable, nonmodal component with a message, optional action and dismiss button. First consumer is repository discovery; demonstrate its states in the development gallery. Rate-limit waiting remains footer feedback, not a popup (`gh-ticker-7rs.12`). |
-| Repository discovery notice | Planned minimal row in the feed header, below search and above events: one descriptive sentence, X to close, and + to add only if the repository is not already active. Already-active repositories show the sentence and X only. No aggregated Review flow or separate review screen. Newly discovered repositories inherit a disabled organization's disabled state and do not poll; they are available through Show disabled. Otherwise they start enabled and appear in the repository list: under an already-watched organization they also inherit watching and begin polling automatically; otherwise they remain unwatched and unpolled. Disabled-parent inheritance takes precedence over watching. The notice does not gate inherited watching. X dismisses without changing repository state. Active means watching; + starts watching/polling that repository and is omitted when already watching. Repositories inheriting a disabled organization's state produce no discovery notice and remain accessible through Show disabled; the notice never overrides a disabled parent (`gh-ticker-7rs.13`). |
+| Enabled / disabled | Persistent participation gate. Disabled repositories stop polling, disappear from normal rows/activity and retain watch preference/history. Parent/master gates still win. |
+| Show disabled | Read-only row visibility; does not enable or watch anything. |
+| Watching / unwatched | Background repository polling/storage on/off. Unwatch preserves history and display selections. Owner watch-off also establishes the future-child baseline; watch-on affects enabled, shown children only. |
+| Shown / filtered out | Display selection after intersecting persistent filters. Owner show affects enabled children and starts watching; owner hide preserves watch. |
+| Search-scoped actions | All/matches labels follow category/query. Enable/Disable uses full-catalog repository full-name matches including disabled, and changes parent participation only for matching owner names. Check the match count when targeting one full repository name; owner/empty query is needed to re-enable a disabled parent. |
+| Person / event-type filter | Display-only, no watch control or reduction in repository requests/raw storage. People means actors seen in collected activity, not account-wide subscriptions. |
+| Actor | Optional source identity performing an action: person or bot. Legacy Events supply one; resource observations do not infer an action actor from authors or reviewers. Known-actor exclusions leave unattributed observations eligible. |
+| Source | GitHub is the provider; gh is its transport/authentication client, not another source. |
+| Event | Legacy/mock Events API record keyed by source event ID. Supplementary live Events are raw-only and create no live rows/effects. |
+| Resource observation | Durable observed appearance/change in one of seven native resource families, not a fabricated Event. Initial/restart/Refresh baselines are quiet; missing records never prove deletion. |
+| Activity projection | `ActivityRecord::Event` or `ActivityRecord::Resource` in `sources/github/activity.rs`; optional actor/occurrence time, separate source update time and mixed-history cursor. |
+| Observed time | Local collection time of a resource snapshot, explicitly labeled Observed. Not the time a GitHub mutation occurred. Mixed activity sorts by this time or legacy Event occurrence time. |
+| Meaningful version | Versioned SHA-256 hash of selected canonical resource fields in `resources.rs`; detects meaningful changes, not every raw-field change. |
+| Replay fingerprint | Versioned SHA-256 hash of the entire serialized snapshot input; checks idempotent token reuse, not meaningful-version equality. Legacy full JSON replay remains supported. |
+| Receipt | One received raw value with local ID, receive time, source and origin; repeat source IDs still produce receipts. Occurrence and receipt time differ. |
+| Event archive | Private append-only SQLite receipts, no pruning or startup reset. Startup restores the latest 100 mixed resource/legacy activity records; hidden pagination/index internals are not exposed history UX. |
+| Budget waiting | Read-only Resuming in MM:SS for a known next permitted attempt, or Waiting for GitHub for unknown timing. Countdown is not guaranteed recovery or an API probe; Refresh cannot bypass limits. |
 
-Owner/org rows also have watch eyes. Owner watch-off covers all children and establishes an unwatched baseline for future children; individual repositories may be re-enabled for watching. Owner watch-on starts watching only enabled, checked/shown children; disabled and filtered-out children remain untouched. This differs from owner display-show, which changes display selections as well. Checking/showing an owner shows and starts watching its enabled children only; disabled children stay disabled, hidden and unpolled. Unchecking an owner filters activity out without changing watch preferences. Parent/master gates still apply.
+## Lifecycle boundaries
 
-## Budget feedback (implemented) and planned feed simplification
+- **Startup:** expanded Activity, latest mixed activity page, empty Activity search and no temporary facets; never restore configuration navigation or collapse state.
+- **Keep:** archive, subscriptions/expansions/category queries, sounds, master activity/source/interval, position and independent ticker/configuration sizes. Legacy settings aliases and former App-tab migration remain supported. Mock mode uses its own profile/archive and starts offline.
+- **Discovery:** first successful complete catalog (even empty) is silent. Later eligible IDs queue one notice at a time; disabled-owner discoveries remain silent. Seen/dismissed IDs are session-only, survive Refresh, and reset on source/accepted account-ID change. Plus starts watch without showing/enabling/dismissing; × changes no preferences.
+- **Search:** preserve separate queries on view/category switches. Clearing Settings search removes highlights; it changes no values and adds no new restart persistence.
+- **Removed UI:** grouping buttons, Newer/Older, page metadata, ordinary footer counts/source label and Fit. Automatic fitting/archive integrity remain. History redesign is backlog `.8`; screen-reader semantics are backlog `.17`, distinct from implemented keyboard focus/operation and tooltip text.
 
-`gh-ticker-7rs.2` implements automatic budget pacing and footer feedback (alongside the event name when collapsed): **Resuming in MM:SS** names the known next permitted attempt (not guaranteed server recovery); **Waiting for GitHub** avoids inventing reset/retry timing. The read-only countdown uses the existing UI clock, accounts for later repository/server intervals and never probes the API. Pause/offline hides it. Refresh and mode changes preserve enforced waits. Missing headers do not erase a known budget before reset. No blocking budget popup or override of GitHub limits.
-
-Still planned: remove grouping buttons, Newer/Older controls, page metadata and ordinary footer item counts without deleting archive data or latest-page restoration. History UX redesign remains iceboxed. Error status will move to the footer's left edge and continue to open Debug.
-
-## Current reset boundaries
-
-- **Startup:** open page 1 of the expanded activity feed (latest 100 unique archived events), empty feed search, All events grouping, no view facets. Do not restore Controls visibility or collapsed navigation.
-- **Keep:** archive, subscriptions, sound assignments/mode/enabled state, Activity enabled, source mode, polling interval, window position/sizes, repository-tree expansions, last `SubscriptionTab` and each subscription query in `Preferences.subscriptions`. Serde aliases read legacy `settings`; the former App tab migrates to Repositories. `--mock` still intentionally starts offline in its separate profile/archive.
-- **Reset view:** clear only feed search/grouping/facets. **Reset drill-down:** preserve search. **Reset filters:** restore subscription rules. **Fit:** restore automatic ticker height, preserving width and filters.
+For pending current verification, historical native proof and remaining OS/Finder limits, see [verification status](e2e-verification.md). `.16` remains blocked for OS keyboard/hover (`CGPreflightPostEventAccess=false`); `.8` history redesign and `.17` screen-reader semantics remain deferred.
