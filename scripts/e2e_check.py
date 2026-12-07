@@ -3,9 +3,11 @@
 
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 import importlib.util
 import math
 import os
@@ -14,6 +16,7 @@ import re
 import shutil
 from pathlib import Path
 import shlex
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -65,7 +68,9 @@ def fixture_response(root, args, mode):
         body = {"total_count": 0, "workflow_runs": []} if family == "actions/runs" else []
         if family == "branches":
             previous = sum(row.get("mode") == mode
-                           and row["endpoint"].split("?", 1)[0] == path
+                           and (row["endpoint"].split("?", 1)[0] == path
+                                or any(member["repository"] == repository and not member.get("error")
+                                       for member in row.get("aliases", [])))
                            for row in records(root / "requests.jsonl"))
             version = 1 if previous == 0 else 2
             etag = f'"e2e-{mode}-{path}-page1-v{version}"'
@@ -84,7 +89,7 @@ def fixture_response(root, args, mode):
     return 500, {"message": "Unexpected fixture endpoint; use numeric native resource routes"}, etag
 
 
-# The same file supplies both PATH shims, so no external Python packages are needed.
+# Only audio uses a PATH interceptor; HTTP never invokes a credential-bearing CLI.
 def helper(kind):
     root = Path(os.environ["GH_TICKER_E2E_ROOT"])
     if kind == "afplay":
@@ -95,30 +100,177 @@ def helper(kind):
             os.execv("/usr/bin/afplay", ["/usr/bin/afplay", *sys.argv[2:]])
         return 0
 
-    args = sys.argv[2:]
-    endpoint = args[-1] if args else ""
-    path = endpoint.split("?", 1)[0]
-    conditional = any(arg.lower().startswith("if-none-match:") for arg in args)
-    mode = "burst" if os.environ.get("GH_TICKER_UI_BURST") else "normal"
-    status, body, etag = fixture_response(root, args, mode)
-    budget = os.environ.get("GH_TICKER_UI_BUDGET")
-    headers = "X-RateLimit-Remaining: 4999\r\n"
-    if budget:
-        require(path == "/user", "Budget fixture must not dispatch beyond account check")
-        headers = "X-RateLimit-Remaining: 0\r\n"
-        if budget == "known":
-            headers += f"X-RateLimit-Reset: {int(time.time()) + 300}\r\n"
+    raise ValueError("Only afplay interception is supported")
+
+
+def graphql_response(root, payload, mode):
+    query = payload.get("query", "")
+    require(isinstance(query, str) and query.startswith("query BranchInventories {"),
+            "Expected BranchInventories query")
+    members = re.findall(r'(r\d+):\s*repository\(owner:\s*("(?:[^"\\]|\\.)*"),\s*name:\s*("(?:[^"\\]|\\.)*")\)', query)
+    require(1 <= len(members) <= 8 and query.count("repository(") == len(members)
+            and len({member[0] for member in members}) == len(members), "Invalid alias batch")
+    expected = "query BranchInventories { rateLimit { cost remaining resetAt } "
+    for alias, owner, name in members:
+        expected += (f'{alias}: repository(owner: {owner}, name: {name}) '
+                     '{ databaseId refs(refPrefix: "refs/heads/", first: 100, '
+                     'orderBy: {field: ALPHABETICAL, direction: ASC}) '
+                     '{ nodes { name target { oid } } pageInfo { hasNextPage } } } ')
+    expected += "}"
+    require(" ".join(query.split()) == " ".join(expected.split()), "Incomplete inventory query")
+    # A remote-future reset would stretch adaptive primary pacing by days and
+    # prevent the fixture's ordinary 15-second branch revisit/change.
+    data = {"rateLimit": {"cost": 1, "remaining": 4999,
+                          "resetAt": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}}
+    aliases, errors = [], []
+    seen = set()
+    for alias, owner, name in members:
+        owner, name = json.loads(owner), json.loads(name)
+        repository = {"widget-api": 201, "other" if mode == "burst" else "legally-blocked-demo": 202}.get(name)
+        require(owner == "sample-org" and repository and repository not in seen, "Unexpected repository identity")
+        seen.add(repository)
+        blocked = repository == 202 and mode != "burst"
+        member = {"alias": alias, "repository": repository, "error": blocked}
+        if blocked:
+            data[alias] = None
+            errors.append({"message": "Public E2E legal restriction fixture", "path": [alias]})
         else:
-            status, body = 429, {"message": "Budget reset timing unknown"}
-    with (root / "requests.jsonl").open("a") as log:
-        log.write(json.dumps({"timestamp": time.time(), "monotonic": time.monotonic(),
-                              "endpoint": endpoint, "status": status,
-                              "conditional": conditional, "etag": etag, "mode": mode}) + "\n")
-    print(f"HTTP/2 {status}\r\nETag: {etag}\r\nX-Poll-Interval: 1\r\n"
-          f"{headers}\r\n", end="")
-    if body is not None:
-        print(json.dumps(body))
-    return 1 if status >= 400 else 0
+            _, refs, _ = fixture_response(root, [resource_endpoint(repository, "branches")], mode)
+            member["refs"] = refs
+            data[alias] = {"databaseId": repository,
+                           "refs": {"nodes": [{"name": ref["name"], "target": {"oid": ref["commit"]["sha"]}} for ref in refs],
+                                    "pageInfo": {"hasNextPage": False}}}
+        aliases.append(member)
+    body = {"data": data}
+    if errors:
+        body["errors"] = errors
+    return body, aliases
+
+
+@contextmanager
+def fixture_http(root, env):
+    """Own a bounded loopback-only server and freeze scenario flags per launch."""
+    mode = "burst" if env.get("GH_TICKER_UI_BURST") else "normal"
+    budget = env.get("GH_TICKER_UI_BUDGET")
+
+    class Server(HTTPServer):
+        def __init__(self, *args):
+            self.active_lock = threading.Lock()
+            self.active = None
+            self.stopping = False
+            super().__init__(*args)
+
+        def interrupt(self):
+            with self.active_lock:
+                self.stopping = True
+                if self.active is not None:
+                    self.disconnect(self.active, socket.SHUT_RDWR)
+
+        @staticmethod
+        def disconnect(connection, how):
+            try:
+                connection.shutdown(how)
+            except OSError:
+                pass
+
+        def process_request(self, request, address):
+            # A socket timeout bounds inactivity only. This timer also bounds
+            # slow-drip headers/body, starting before the handler reads either.
+            self.expired = threading.Event()
+
+            def expire():
+                self.expired.set()
+                self.disconnect(request, socket.SHUT_RD)
+
+            timer = threading.Timer(2, expire)
+            timer.name = "fixture-http-deadline"
+            with self.active_lock:
+                if self.stopping:
+                    self.close_request(request)
+                    return
+                self.active = request
+            timer.start()
+            try:
+                super().process_request(request, address)
+            finally:
+                timer.cancel()
+                timer.join()
+                with self.active_lock:
+                    self.active = None
+
+        def handle_error(self, request, address):
+            pass  # Disconnects must not print arbitrary request data/tracebacks.
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass  # Never log headers, credentials, or arbitrary request text.
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(2)
+
+        def do_GET(self):
+            self.dispatch()
+
+        def do_POST(self):
+            self.dispatch()
+
+        def dispatch(self):
+            status, body, etag, aliases = 400, {"message": "Invalid fixture request"}, None, []
+            headers = {"X-Poll-Interval": "1", "X-RateLimit-Remaining": "4999"}
+            try:
+                require(not self.server.expired.is_set(), "Fixture request deadline exceeded")
+                if self.headers.get("Authorization") != "Bearer fixture_token":
+                    status = 401
+                elif budget and self.path != "/user":
+                    status = 500
+                elif self.command == "GET":
+                    args = [f"If-None-Match: {self.headers['If-None-Match']}"] if self.headers.get("If-None-Match") else []
+                    status, body, etag = fixture_response(root, [*args, self.path], mode)
+                elif self.path == "/graphql":
+                    require(not self.headers.get("Transfer-Encoding"), "Chunked body unsupported")
+                    length = int(self.headers.get("Content-Length", "0"))
+                    require(0 < length <= 65536, "Invalid body size")
+                    raw = self.rfile.read(length)
+                    require(len(raw) == length, "Incomplete body")
+                    body, aliases = graphql_response(root, json.loads(raw), mode)
+                    status = 200
+                if budget and self.path == "/user" and status == 200:
+                    headers["X-RateLimit-Remaining"] = "0"
+                    if budget == "known":
+                        headers["X-RateLimit-Reset"] = str(int(time.time()) + 300)
+                    else:
+                        status, body = 429, {"message": "Budget reset timing unknown"}
+            except (AssertionError, ValueError, TypeError, AttributeError, OSError):
+                status, body, aliases = 400, {"message": "Invalid fixture request"}, []
+            raw = b"" if body is None else json.dumps(body).encode()
+            row = {"timestamp": time.time(), "monotonic": time.monotonic(),
+                   "method": self.command, "endpoint": self.path, "status": status,
+                   "conditional": bool(self.headers.get("If-None-Match")), "etag": etag,
+                   "mode": mode, "aliases": aliases, "body_hex": raw.hex()}
+            with (root / "requests.jsonl").open("a") as log:
+                log.write(json.dumps(row) + "\n")
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            if etag:
+                self.send_header("ETag", etag)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = Server(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                              name="fixture-http")
+    thread.start()
+    try:
+        yield dict(env, GH_TICKER_UI_HTTP_ADDR=f"127.0.0.1:{server.server_port}")
+    finally:
+        server.interrupt()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def records(path):
@@ -136,26 +288,82 @@ def check_pacing(requests, rebaseline_blocked=False):
     require(gaps and min(gaps) >= 1.0, f"Dispatch gap below 1s: {gaps}")
     previous = {}
     for row in requests:
-        path = row["endpoint"].split("?", 1)[0]
-        if not path.startswith("/repositories/"):
-            continue
-        if path in previous:
-            prior = previous[path]
-            # Only an explicit Refresh may retry a suspended repository early.
-            refreshed = rebaseline_blocked and row["status"] == prior["status"] == 451 and any(
-                item["endpoint"] == "/user" and prior["monotonic"] < item["monotonic"] < row["monotonic"]
-                for item in requests)
-            require(refreshed or row["monotonic"] - prior["monotonic"] >= 15.0,
-                    f"Resource cycle below 15s: {prior}, {row}")
-        previous[path] = row
+        paths = ([f"/repositories/{member['repository']}/branches" for member in row.get("aliases", [])]
+                 if row["endpoint"] == "/graphql" else [row["endpoint"].split("?", 1)[0]])
+        for path in paths:
+            if not path.startswith("/repositories/"):
+                continue
+            prior = previous.get(path)
+            # Alias failure followed by REST fallback is one logical sample.
+            if prior and prior["endpoint"] == "/graphql" and row["endpoint"] != "/graphql" and any(
+                    member["repository"] == int(path.split("/")[2]) and member.get("error")
+                    for member in prior.get("aliases", [])):
+                previous[path] = row
+                continue
+            if prior:
+                refreshed = rebaseline_blocked and any(
+                    item["endpoint"] == "/user" and prior["monotonic"] < item["monotonic"] < row["monotonic"]
+                    for item in requests) and (row["status"] == 451 or any(
+                        member.get("error") and member["repository"] == int(path.split("/")[2])
+                        for member in row.get("aliases", [])))
+                require(refreshed or row["monotonic"] - prior["monotonic"] >= 15.0,
+                        f"Resource cycle below 15s: {prior}, {row}")
+            previous[path] = row
     return min(gaps)
+
+
+def branch_samples(requests, repository):
+    samples = []
+    for row in requests:
+        if row["endpoint"] != "/graphql":
+            continue
+        require(row.get("method") == "POST" and row["status"] == 200 and not row["conditional"],
+                f"Invalid physical GraphQL request: {row}")
+        aliases = row.get("aliases", [])
+        require(1 <= len(aliases) <= 8 and len({m["alias"] for m in aliases}) == len(aliases)
+                and len({m["repository"] for m in aliases}) == len(aliases), "Invalid physical aliases")
+        body = json.loads(bytes.fromhex(row["body_hex"]))
+        require(set(body.get("data", {})) == {"rateLimit", *(member["alias"] for member in aliases)},
+                "Physical member evidence is incomplete")
+        for member in aliases:
+            require(member["repository"] in (201, 202)
+                    and bool(member.get("error")) == (row["mode"] == "normal" and member["repository"] == 202),
+                    "Unexpected member identity/error policy")
+            actual = body["data"].get(member["alias"])
+            if member.get("error"):
+                require(actual is None and any(error.get("path") == [member["alias"]]
+                        for error in body.get("errors", [])), "Missing alias error evidence")
+            else:
+                refs = member["refs"]
+                require(isinstance(actual, dict) and actual["databaseId"] == member["repository"]
+                        and actual["refs"]["pageInfo"]["hasNextPage"] is False
+                        and actual["refs"]["nodes"] == [{"name": ref["name"], "target": {"oid": ref["commit"]["sha"]}} for ref in refs],
+                        "Alias evidence/identity mismatch")
+                if member["repository"] == repository:
+                    samples.append((row, refs))
+    return samples
+
+
+def check_branch_samples(requests, repository, burst=False):
+    samples = branch_samples(requests, repository)
+    require(len(samples) >= (2 if burst else 3), f"Missing baseline/change/unchanged GraphQL samples for {repository}")
+    names = [f"fixture-{index}" for index in (range(repository - 201, 6, 2) if burst else [0])]
+    versions = []
+    for _, refs in samples:
+        require([ref["name"] for ref in refs] == names, "Wrong branch identities")
+        shas = {ref["commit"]["sha"] for ref in refs}
+        require(shas in ({"a" * 40}, {"b" * 40}), "Wrong ref versions")
+        versions.append(next(iter(shas)))
+    expected = (["a" * 40] if versions[0] == "a" * 40 else []) + ["b" * 40] * (len(versions) - int(versions[0] == "a" * 40))
+    require(versions == expected, f"Branch must change once globally then stay at b: {versions}")
+    return samples
 
 
 def check_requests(requests):
     paths = Counter(row["endpoint"].split("?", 1)[0] for row in requests)
     require(paths["/user"] == 2, f"Expected two account requests: {paths}")
     require(paths["/user/repos"] == 2, f"Expected two repository discoveries: {paths}")
-    allowed = {"/user", "/user/repos", "/repos/sample-org/widget-api/events",
+    allowed = {"/graphql", "/user", "/user/repos", "/repos/sample-org/widget-api/events",
                "/repos/sample-org/legally-blocked-demo/events"}
     allowed.update(f"/repositories/{repo}/{family}" for repo in (201, 202) for family in RESOURCE_FAMILIES)
     require(set(paths) <= allowed and all(row["status"] in (200, 304, 451) for row in requests),
@@ -174,26 +382,30 @@ def check_requests(requests):
     require(len(catalogs) == 2 and catalogs[0]["monotonic"] < blocked[0]["monotonic"]
             < accounts[1]["monotonic"] < catalogs[1]["monotonic"] < blocked[1]["monotonic"],
             "Blocked repository must stay suspended until the single debounced Refresh")
-    for family in RESOURCE_FAMILIES:
+    check_branch_samples(requests, 201)
+    require(sum(member["repository"] == 202 and member.get("error", False)
+                for row in requests for member in row.get("aliases", [])) == 2,
+            "Blocked alias must stay suspended until Refresh")
+    require(not any(row["endpoint"] == resource_endpoint(201, "branches") for row in requests),
+            "Healthy branches must stay GraphQL")
+    for row in blocked:
+        require(any(item["endpoint"] == "/graphql" and item["monotonic"] < row["monotonic"]
+                    and any(member["repository"] == 202 and member.get("error") for member in item["aliases"])
+                    and not any(other["endpoint"] == "/user" and item["monotonic"] < other["monotonic"] < row["monotonic"] for other in requests)
+                    for item in requests), "Missing GraphQL alias failure before REST fallback")
+    for family in RESOURCE_FAMILIES[1:]:
         stream = [row for row in requests if row["endpoint"] == resource_endpoint(201, family)]
         require(stream and stream[0]["status"] == 200 and not stream[0]["conditional"],
                 f"Missing quiet first snapshot for {family}: {stream}")
         require(all(row["status"] in (200, 304) and row["conditional"] for row in stream[1:]),
                 f"Unexpected rebaseline/status for {family}: {stream}")
-        if family == "branches":
-            require(any(row["status"] == 304 for row in stream[1:]), f"Missing branch conditional 304: {stream}")
-            changed = stream[0]["etag"].endswith('v1"')
-            expected = [200, 200] if changed else [200]
-            require([row["status"] for row in stream] == expected + [304] * (len(stream) - len(expected)),
-                    f"Branch must change once globally, then stay at v2 across restart: {stream}")
-        else:
-            require(all(row["status"] == 304 for row in stream[1:]),
-                    f"Unchanged empty resource must use its own page ETag: {stream}")
+        require(len(stream) >= 2 and all(row["status"] == 304 for row in stream[1:]),
+                f"Unchanged empty resource must use its own page ETag: {stream}")
     events = [row for row in requests if row["endpoint"].startswith("/repos/sample-org/widget-api/events")]
     require(len(events) == 1 and events[0]["status"] == 200 and not events[0]["conditional"],
             f"Expected one raw-only Events supplement, not a primary poll: {events}")
     gap = check_pacing(requests, rebaseline_blocked=True)
-    return f"requests={len(requests)}, seven native baselines, branch 304, 451=2, min-gap={gap:.2f}s"
+    return f"requests={len(requests)}, seven native baselines, GraphQL unchanged 200, REST 304, 451=2, min-gap={gap:.2f}s"
 
 
 def check_burst_captures(text, log):
@@ -319,7 +531,10 @@ def gui_command(repo, env, output):
 def run_gui(repo, env, number):
     log = Path(f"/tmp/gh-ticker-e2e-run{number}.log")
     # Hold exclusion through cleanup, before the temporary bundle is removed.
-    with guard.gui_session(), log.open("w") as output:
+    with guard.gui_session(), log.open("w") as output, \
+            (fixture_http(Path(env["GH_TICKER_E2E_ROOT"]), env)
+             if env.get("GH_TICKER_UI_LIVE_FIXTURES") == "1" else nullcontext()) as http_env:
+        env = http_env if http_env is not None else env
         try:
             with gui_command(repo, env, output) as (command, fixture_env):
                 try:
@@ -389,7 +604,7 @@ def run_burst(repo, env, root, events):
     snapshot_end = snapshot_boundary(root / "burst.sqlite3")
     requests = records(root / "requests.jsonl")[before:]
     check_pacing(requests)
-    allowed = {"/user", "/user/repos?per_page=100&page=1&sort=full_name&affiliation=owner,collaborator,organization_member"}
+    allowed = {"/graphql", "/user", "/user/repos?per_page=100&page=1&sort=full_name&affiliation=owner,collaborator,organization_member"}
     allowed.update(resource_endpoint(repository, family) for repository in (201, 202) for family in RESOURCE_FAMILIES)
     allowed.update(f"/repos/sample-org/{name}/events?per_page=100&page=1" for name in ("widget-api", "other"))
     require(all(row["mode"] == "burst" and row["endpoint"] in allowed and row["status"] in (200, 304)
@@ -398,13 +613,15 @@ def run_burst(repo, env, root, events):
             and sum(row["endpoint"].startswith("/user/repos?") for row in requests) == 1,
             "Burst must discover once")
     for repository in (201, 202):
-        for family in RESOURCE_FAMILIES:
+        check_branch_samples(requests, repository, burst=True)
+        require(not any(row["endpoint"] == resource_endpoint(repository, "branches") for row in requests),
+                "Burst branches must stay GraphQL")
+        for family in RESOURCE_FAMILIES[1:]:
             stream = [row for row in requests if row["endpoint"] == resource_endpoint(repository, family)]
             require(stream and stream[0]["status"] == 200 and not stream[0]["conditional"],
                     f"Missing burst baseline {repository}/{family}")
-            if family == "branches":
-                require(len(stream) >= 2 and stream[1]["status"] == 200 and stream[1]["conditional"],
-                        f"Missing burst branch change {repository}")
+            require(all(row["status"] == 304 and row["conditional"] for row in stream[1:]),
+                    f"Unchanged burst REST stream must use 304: {stream}")
     require(sum("/events?" in row["endpoint"] for row in requests) <= 1,
             "Events supplement must not compete with native scans inside 900s")
     require(len(records(root / "audio.jsonl")) == audio_before, "Burst render check must not play sound")
@@ -412,17 +629,63 @@ def run_burst(repo, env, root, events):
         observations = [json.loads(row[0]) for row in connection.execute(
             "SELECT observation_json FROM resource_observation_history")]
         require(len(observations) == 6 and Counter(row["scope"]["repository_id"] for row in observations) == {201: 3, 202: 3}
-                and all(row["kind"] == "Branches" and row["change"] == "Changed" for row in observations),
+                and all(row["kind"] == "Branches" and row["change"] == "Changed" for row in observations)
+                and Counter((row["scope"]["repository_id"], row.get("key")) for row in observations)
+                == Counter((201 + index % 2, f"fixture-{index}") for index in range(6)),
                 f"Expected six native ref changes: {observations}")
-        for repository in (201, 202):
-            bodies = [json.loads(row[0]) for row in connection.execute(
-                "SELECT body FROM resource_receipts WHERE repository_id=? AND kind=? AND status=200 ORDER BY observed_at",
-                (str(repository), json.dumps("Branches")))]
-            require(len(bodies) == 2 and all(len(body) == 3 for body in bodies)
-                    and {ref["commit"]["sha"] for body in bodies for ref in body} == {"a" * 40, "b" * 40},
-                    f"Missing durable baseline/change evidence for {repository}: {bodies}")
-        check_quiet_snapshots(connection, snapshot_start, snapshot_end, repositories=(201, 202))
+        physical = records(root / "requests.jsonl")
+        changes = check_branch_observations(connection, physical, "burst", (201, 202))
+        check_graphql_archive(connection, physical, mode="burst", repositories=(201, 202))
+        check_quiet_snapshots(connection, snapshot_start, snapshot_end, repositories=(201, 202),
+                              expected_changes=changes)
     return f"burst: gradual reveals, six durable resource observations, no audio ({log})"
+
+
+def check_graphql_archive(connection, requests, mode, repositories):
+    physical = [row for row in requests if row["mode"] == mode and row["endpoint"] == "/graphql"]
+    archived = connection.execute("SELECT status, body FROM github_graphql_receipts").fetchall()
+    expected = Counter((row["status"], bytes.fromhex(row["body_hex"])) for row in physical)
+    require(expected and Counter((status, bytes(body)) for status, body in archived) == expected,
+            "Physical GraphQL receipts must match archive BLOBs byte-for-byte exactly once")
+    fabricated = connection.execute("SELECT repository_id FROM resource_receipts WHERE kind=? AND status=200",
+                                     (json.dumps("Branches"),)).fetchall()
+    require(not fabricated, f"Fabricated REST branch envelopes: {fabricated}")
+    for repository in repositories:
+        samples = branch_samples(physical, repository)
+        require(samples, f"Missing physical samples for {repository}")
+        final = samples[-1][1]
+        require(all(ref["commit"]["sha"] == "b" * 40 for ref in final), "Missing final b inventory")
+        states = [json.loads(row[0]) for row in connection.execute(
+            "SELECT record_json FROM resource_state WHERE repository_id=? AND kind=?",
+            (str(repository), json.dumps("Branches")))]
+        require(Counter((row["key"], row["raw"]["commit"]["sha"]) for row in states)
+                == Counter((ref["name"], ref["commit"]["sha"]) for ref in final),
+                f"Wrong durable branch state for {repository}: {states}")
+
+
+def check_branch_observations(connection, requests, mode, repositories):
+    """Prove native change payloads and IDs independently of final stream state."""
+    expected = Counter()
+    for repository in repositories:
+        samples = branch_samples([row for row in requests if row["mode"] == mode], repository)
+        changed = [after for (_, before), (_, after) in zip(samples, samples[1:]) if before != after]
+        require(len(changed) == 1, f"Expected one changed HTTP inventory for {repository}")
+        expected.update((repository, ref["name"], ref["name"], ref["commit"]["sha"])
+                        for ref in changed[0])
+    actual, changes = Counter(), {}
+    for rowid, text in connection.execute("SELECT id, observation_json FROM resource_observation_history"):
+        observation = json.loads(text)
+        require(observation.get("id") == f"resource:{rowid}", "Wrong durable observation ID")
+        require(observation.get("kind") == "Branches" and observation.get("change") == "Changed",
+                "Expected native branch change observation")
+        raw = observation.get("raw")
+        require(isinstance(raw, dict) and isinstance(raw.get("commit"), dict),
+                "Missing native branch observation payload")
+        repository = observation.get("scope", {}).get("repository_id")
+        actual[(repository, observation.get("key"), raw.get("name"), raw["commit"].get("sha"))] += 1
+        changes.setdefault((repository, "Branches"), []).append(observation["id"])
+    require(actual == expected, "Native branch observation payloads must match changed HTTP aliases")
+    return changes
 
 
 def snapshot_boundary(database):
@@ -434,7 +697,7 @@ def snapshot_boundary(database):
             "SELECT COALESCE(MAX(ROWID), 0) FROM resource_committed_snapshots").fetchone()[0]
 
 
-def check_quiet_snapshots(connection, start, end, repositories=(201,)):
+def check_quiet_snapshots(connection, start, end, repositories=(201,), expected_changes=None):
     """Validate one run's (start, end] commits, never aggregate restart counts."""
     bounds = f"ROWID ({start}, {end}]"
     require(0 <= start <= end, f"Invalid snapshot bounds {bounds}; recapture run boundaries")
@@ -445,6 +708,7 @@ def check_quiet_snapshots(connection, start, end, repositories=(201,)):
     kinds = {"Branches", "PullRequests", "Issues", "IssueComments", "ReviewComments", "WorkflowRuns", "Releases"}
     expected = {(repository, kind) for repository in repositories for kind in kinds}
     seen = set()
+    committed_changes = Counter()
     for rowid, repository, kind, baseline, observations in rows:
         stream = (int(repository), json.loads(kind))
         context = f"stream {stream[0]}/{stream[1]} at ROWID {rowid} in {bounds}"
@@ -455,13 +719,24 @@ def check_quiet_snapshots(connection, start, end, repositories=(201,)):
         if stream not in seen:
             require(baseline == 1,
                     f"First native snapshot is not baseline=1 for {context}; inspect startup/restart rebaseline")
+        ids = json.loads(observations)
         if baseline == 1:
-            require(json.loads(observations) == [],
+            require(ids == [],
                     f"Nonempty quiet baseline for {context}; inspect baseline observation IDs")
+        elif expected_changes is not None:
+            require(isinstance(ids, list) and all(isinstance(value, str) for value in ids),
+                    f"Invalid change observation IDs for {context}")
+            if ids:
+                require(Counter(ids) == Counter(expected_changes.get(stream, [])),
+                        f"Wrong change observation IDs for {context}")
+                committed_changes.update(ids)
         seen.add(stream)
     missing = sorted(expected - seen)
     require(not missing,
             f"Missing native snapshot streams {missing} in {bounds}; inspect run completion and boundaries")
+    if expected_changes is not None:
+        require(committed_changes == Counter(value for ids in expected_changes.values() for value in ids),
+                f"Missing or duplicate native change commits in {bounds}")
 
 
 def check_normal_archive(root, requests, restart, sound, snapshot_start, snapshot_end):
@@ -469,9 +744,15 @@ def check_normal_archive(root, requests, restart, sound, snapshot_start, snapsho
         observations = [json.loads(row[0]) for row in connection.execute(
             "SELECT observation_json FROM resource_observation_history")]
         require(len(observations) == 1 and observations[0]["kind"] == "Branches"
-                and observations[0]["change"] == "Changed",
+                and observations[0]["change"] == "Changed"
+                and observations[0].get("scope", {}).get("repository_id") == 201
+                and observations[0].get("key") == "fixture-0",
                 f"Expected exactly one durable branch observation across restart: {observations}")
-        check_quiet_snapshots(connection, snapshot_start, snapshot_end)
+        physical = records(root / "requests.jsonl")
+        changes = check_branch_observations(connection, physical, "normal", (201,))
+        check_quiet_snapshots(connection, snapshot_start, snapshot_end,
+                              expected_changes={} if restart else changes)
+        check_graphql_archive(connection, physical, mode="normal", repositories=(201,))
         raw = connection.execute("SELECT origin, event_json FROM event_receipts").fetchall()
         require(len(raw) == (4 if restart else 2)
                 and {json.loads(row[1])["id"] for row in raw} == {"e2e-push", "e2e-pr-synchronize"}
@@ -481,8 +762,8 @@ def check_normal_archive(root, requests, restart, sound, snapshot_start, snapsho
     require(len(audio) == 1 and audio[0]["args"] == [str(sound)],
             f"Expected only one automatic native-change sound across restart: {audio}")
     if not restart:
-        changed = [row for row in requests if row["endpoint"] == resource_endpoint(201, "branches")
-                   and row["status"] == 200 and row["conditional"]]
+        samples = branch_samples(requests, 201)
+        changed = [row for (prior, before), (row, after) in zip(samples, samples[1:]) if before != after]
         require(len(changed) == 1 and audio[0]["timestamp"] >= changed[0]["timestamp"],
                 "No baseline/history/Events sound may precede the fresh branch change")
 
@@ -490,7 +771,7 @@ def check_normal_archive(root, requests, restart, sound, snapshot_start, snapsho
 def run_inline_checks(repo, env, root):
     # Pure mock data: no scheduler timing, receipt reuse or user preference stores.
     env = env.copy()
-    for key in ("GH_TICKER_UI_LIVE_FIXTURES", "GH_TICKER_UI_ARCHIVE", "GH_TICKER_UI_SOUND"):
+    for key in ("GH_TICKER_UI_LIVE_FIXTURES", "GH_TICKER_UI_HTTP_ADDR", "GH_TICKER_UI_ARCHIVE", "GH_TICKER_UI_SOUND"):
         env.pop(key, None)
     before = (len(records(root / "requests.jsonl")), len(records(root / "audio.jsonl")))
     run_gui(repo, dict(env, GH_TICKER_UI_NAVIGATION_CHECK="1"), 7)
@@ -521,7 +802,7 @@ def main():
         root = Path(directory).resolve()
         bin_dir = root / "bin"
         bin_dir.mkdir()
-        for name in ("gh", "afplay"):
+        for name in ("afplay",):
             shim = bin_dir / name
             shim.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
                             f"{shlex.quote(str(Path(__file__).resolve()))} --fixture-{name} \"$@\"\n")
@@ -548,7 +829,7 @@ def main():
         for key in ("GH_TICKER_UI_SHORT", "GH_TICKER_UI_BUDGET",
                     "GH_TICKER_UI_SETTINGS_CHECK", "GH_TICKER_UI_SUBSCRIPTIONS_CHECK",
                     "GH_TICKER_UI_BURST", "GH_TICKER_UI_NAVIGATION_CHECK",
-                    "GH_TICKER_UI_ACTIONS_CHECK", "GH_TICKER_UI_RESTART"):
+                    "GH_TICKER_UI_ACTIONS_CHECK", "GH_TICKER_UI_RESTART", "GH_TICKER_UI_HTTP_ADDR"):
             env.pop(key, None)
         env.update(PATH=str(bin_dir) + os.pathsep + env.get("PATH", ""),
                    GH_TICKER_UI_LIVE_FIXTURES="1", GH_TICKER_UI_ARCHIVE=str(root / "events.sqlite3"),
@@ -602,7 +883,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("--fixture-gh", "--fixture-afplay"):
+    if len(sys.argv) > 1 and sys.argv[1] == "--fixture-afplay":
         sys.exit(helper(sys.argv[1].removeprefix("--fixture-")))
     try:
         main()

@@ -17,20 +17,25 @@ enum LaunchMode {
     App { mock: bool },
     Gallery,
     Version,
+    ImportToken,
 }
 
 fn launch_mode(arguments: impl IntoIterator<Item = impl AsRef<str>>) -> LaunchMode {
     let mut mock = false;
     let mut gallery = false;
+    let mut import_token = false;
     for argument in arguments {
         match argument.as_ref() {
             "--version" => return LaunchMode::Version,
             "--gallery" => gallery = true,
+            "--import-token" => import_token = true,
             "--mock" => mock = true,
             _ => {}
         }
     }
-    if gallery {
+    if import_token {
+        LaunchMode::ImportToken
+    } else if gallery {
         LaunchMode::Gallery
     } else {
         LaunchMode::App { mock }
@@ -45,6 +50,14 @@ fn main() -> iced::Result {
                 eprintln!("Unable to write build identity: {error}");
                 std::process::exit(1);
             }
+            return Ok(());
+        }
+        LaunchMode::ImportToken => {
+            if let Err(error) = gh_ticker::sources::github::credentials::import_stdin() {
+                eprintln!("Token import failed: {error}");
+                std::process::exit(1);
+            }
+            println!("GitHub token saved to the OS credential store. Restart GH Ticker.");
             return Ok(());
         }
         LaunchMode::Gallery => {
@@ -172,6 +185,23 @@ mod tests {
         for argument in ["--version-check", "--version=1", "version", "-V"] {
             assert_eq!(launch_mode([argument]), LaunchMode::App { mock: false });
         }
+    }
+
+    #[test]
+    fn token_import_is_explicit_and_version_never_reads_stdin_or_keyring() {
+        assert_eq!(launch_mode(["--import-token"]), LaunchMode::ImportToken);
+        assert_eq!(
+            launch_mode(["--import-token", "--version"]),
+            LaunchMode::Version
+        );
+        assert_eq!(
+            launch_mode(["--version", "--import-token"]),
+            LaunchMode::Version
+        );
+        assert_eq!(
+            launch_mode(["--import-token=secret"]),
+            LaunchMode::App { mock: false }
+        );
     }
 
     #[test]

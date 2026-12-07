@@ -1,136 +1,181 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
+use reqwest::{
+    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    redirect::Policy,
 };
+use std::{collections::BTreeMap, fmt, time::Duration};
 
-const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
-const STDERR_LIMIT: usize = 64 * 1024;
+const BODY_LIMIT: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
-pub struct GhClient {
-    executable: PathBuf,
-    timeout: Duration,
-}
-
-impl Default for GhClient {
-    fn default() -> Self {
-        Self {
-            executable: "gh".into(),
-            timeout: Duration::from_secs(30),
+/// Parsed once at the credential boundary. Debug never exposes the credential.
+#[derive(Clone)]
+pub struct Token(HeaderValue);
+impl Token {
+    pub fn parse(value: &str) -> Result<Self, Error> {
+        if value.is_empty()
+            || value.len() > 4096
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(Error::InvalidToken);
         }
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {value}")).map_err(|_| Error::InvalidToken)?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
+}
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token([redacted])")
     }
 }
 
-impl GhClient {
-    pub fn with_executable(mut self, executable: PathBuf) -> Self {
-        self.executable = executable;
-        self
+#[derive(Clone)]
+pub struct GithubClient {
+    http: reqwest::Client,
+    token: Token,
+    origin: String,
+}
+impl fmt::Debug for GithubClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Do not expose even incidental client/proxy configuration in diagnostics.
+        f.debug_struct("GithubClient")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+impl GithubClient {
+    pub fn new(token: Token) -> Result<Self, Error> {
+        let http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("gh-ticker/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            http,
+            token,
+            origin: "https://api.github.com".into(),
+        })
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
+    /// Explicit development-fixture capability, never selected by production env.
+    /// No user token, DNS, proxy or redirect can escape this loopback origin.
+    #[cfg(debug_assertions)]
+    pub fn loopback_fixture(address: std::net::SocketAddr) -> Result<Self, Error> {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(Error::InvalidEndpoint);
+        }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("gh-ticker/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| Error::Transport)?;
+        Ok(Self {
+            http,
+            token: Token::parse("fixture_token")?,
+            origin: format!("http://{address}"),
+        })
     }
 
     pub async fn get(&self, endpoint: &str, etag: Option<&str>) -> Result<Response, Error> {
-        let path = endpoint.split(['?', '#']).next().unwrap();
-        if !endpoint.starts_with('/')
-            || endpoint.starts_with("//")
-            || endpoint
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '{' | '}'))
-            || path.split('/').any(|segment| matches!(segment, "." | ".."))
-        {
-            return Err(Error::InvalidEndpoint);
-        }
+        validate_endpoint(endpoint)?;
         if etag.is_some_and(|value| value.chars().any(char::is_control)) {
             return Err(Error::InvalidHeader);
         }
-
-        let mut command = Command::new(&self.executable);
-        command.args([
-            "api",
-            "--hostname",
-            "github.com",
-            "--method",
-            "GET",
-            "--include",
-            "-H",
-            "Accept:application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version:2022-11-28",
-        ]);
+        let mut request = self.http.get(format!("{}{endpoint}", self.origin));
         if let Some(etag) = etag {
-            command.arg("-H").arg(format!("If-None-Match:{etag}"));
+            request = request.header("If-None-Match", etag);
         }
-        command
-            .arg(endpoint)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_DEBUG", "")
-            .env("NO_COLOR", "1")
-            .env("GH_PAGER", "cat")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-
-        let mut child = command.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::MissingGh
-            } else {
-                Error::Transport
-            }
-        })?;
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let result = tokio::time::timeout(self.timeout, async {
-            tokio::try_join!(
-                read_bounded(stdout, STDOUT_LIMIT),
-                read_bounded(stderr, STDERR_LIMIT),
-                async { child.wait().await.map_err(|_| Error::Transport) },
-            )
-        })
-        .await;
-        let (stdout, _, status) = match result {
-            Ok(Ok(output)) => output,
-            failure => {
-                // Cancellation of the reads/wait must not leave the process running.
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(match failure {
-                    Err(_) => Error::Timeout,
-                    Ok(Err(error)) => error,
-                    Ok(Ok(_)) => unreachable!(),
-                });
-            }
-        };
-        match Response::parse(&stdout) {
-            Ok(response) => Ok(response),
-            Err(_) if !status.success() => Err(Error::Transport),
-            Err(error) => Err(error),
-        }
+        self.send(request).await
     }
-}
 
-async fn read_bounded(mut reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut output = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let count = reader
-            .read(&mut buffer)
+    pub async fn graphql(&self, query: &str) -> Result<Response, Error> {
+        self.send(
+            self.http
+                .post(format!("{}/graphql", self.origin))
+                .json(&serde_json::json!({"query": query})),
+        )
+        .await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Response, Error> {
+        let mut response = request
+            .header(AUTHORIZATION, self.token.0.clone())
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
             .await
-            .map_err(|_| Error::Transport)?;
-        if count == 0 {
-            return Ok(output);
-        }
-        if count > limit - output.len() {
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        let headers = response_headers(response.headers());
+        if response
+            .content_length()
+            .is_some_and(|n| n > BODY_LIMIT as u64)
+        {
             return Err(Error::OutputTooLarge);
         }
-        output.extend_from_slice(&buffer[..count]);
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if chunk.len() > BODY_LIMIT - body.len() {
+                return Err(Error::OutputTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Response {
+            status,
+            headers,
+            body,
+        })
     }
+
+    #[cfg(test)]
+    #[allow(dead_code)] // Also compiled in lib tests; used by the path-included transport suite.
+    pub(crate) fn for_test(origin: String, timeout: Duration) -> Self {
+        let mut client = Self::new(Token::parse("fixture_token").unwrap()).unwrap();
+        client.origin = origin;
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(timeout)
+            .build()
+            .unwrap();
+        client
+    }
+}
+fn transport_error(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Transport
+    }
+}
+fn response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(key, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|v| (key.as_str().to_owned(), v.to_owned()))
+        })
+        .collect()
+}
+fn validate_endpoint(endpoint: &str) -> Result<(), Error> {
+    let path = endpoint.split(['?', '#']).next().unwrap();
+    if !endpoint.starts_with('/')
+        || endpoint.starts_with("//")
+        || endpoint.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '{' | '}' | '\\' | '#' | '%')
+        })
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(Error::InvalidEndpoint);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -218,7 +263,9 @@ fn header_line<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Error> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    MissingGh,
+    MissingToken,
+    InvalidToken,
+    CredentialStore,
     Timeout,
     OutputTooLarge,
     InvalidEndpoint,
@@ -230,13 +277,17 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::MissingGh => "GitHub CLI executable not found",
-            Self::Timeout => "GitHub CLI request timed out",
-            Self::OutputTooLarge => "GitHub CLI output exceeded its limit",
+            Self::MissingToken => {
+                "No GitHub token configured; import a token or set GH_TICKER_TOKEN"
+            }
+            Self::InvalidToken => "Invalid GitHub token",
+            Self::CredentialStore => "GitHub credential store unavailable",
+            Self::Timeout => "GitHub request timed out",
+            Self::OutputTooLarge => "GitHub response exceeded its limit",
             Self::InvalidEndpoint => "Invalid GitHub API endpoint",
             Self::InvalidHeader => "Invalid GitHub API header",
             Self::MalformedResponse => "Malformed GitHub API response",
-            Self::Transport => "GitHub CLI transport failed",
+            Self::Transport => "GitHub HTTPS transport failed",
         })
     }
 }

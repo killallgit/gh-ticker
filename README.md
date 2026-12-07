@@ -1,10 +1,10 @@
 # GH Ticker
 
-A small Rust + [Iced](https://github.com/iced-rs/iced) **activity ticker**. Live GitHub access uses the existing GitHub CLI login. No separate token form, inbox/read state, desktop notifications, or row click actions.
+A small Rust + [Iced](https://github.com/iced-rs/iced) **activity ticker**. Live GitHub access uses direct token-authenticated HTTPS with bounded multi-repository GraphQL branch batches and native REST fallbacks. No separate token form, inbox/read state, desktop notifications, or row click actions.
 
 ## Development tasks
 
-Install [Task](https://taskfile.dev/installation/) alongside Rust and `gh`. Running `task` only lists commands; it does not open a window.
+Install [Task](https://taskfile.dev/installation/) alongside Rust. `gh` is optional for one-time credential import, not a runtime dependency. Running `task` only lists commands; it does not open a window.
 
 | Command | Purpose | Opens UI? |
 | --- | --- | --- |
@@ -15,27 +15,35 @@ Install [Task](https://taskfile.dev/installation/) alongside Rust and `gh`. Runn
 | `task bundle:macos` | Build an unsigned macOS `.app` with stable bundle ID; prints its path | No |
 | `task test:bundle` | Check bundle metadata/layout and a fake launcher | No |
 | `task build` | Compile the app without launching it | No |
-| `task test` | Offline unit/integration tests with fake CLI processes | No |
-| `task test:live` | Real account/repository/public-feed API smoke check through `gh` | No |
+| `task test` | Offline unit/integration tests with loopback HTTP fixtures | No |
+| `task test:live` | Direct HTTPS account/repository/public-feed smoke check | No |
 | `task fmt` / `task fmt:check` | Apply/check formatting | No |
 | `task lint` | Clippy for all targets | No |
 | `task check` | Formatting check → offline tests → Clippy → build | No |
 
 Extra Cargo arguments can follow `--`, e.g. `task test -- --test github_live` or `task build -- --release`. Run `task setup` first if offline checks report missing dependencies. Live API verification is deliberately excluded from `task check`.
 
-Final frozen-source gates passed **544 Rust / 95 Python tests**, formatting and strict Clippy; release/bundle builds, the **ten-run native suite (82 capture checks)** and isolated LaunchServices `--mock` smoke also passed; see [verification status](docs/e2e-verification.md) for evidence and historical results. Publishing and merge status are tracked in Git and PR #2. Prior approval is not standing permission for unrelated disruptive tests. `task test:ui` requires approval and `ALLOW_GUI=1` because it can disrupt the mouse. No watch/relaunch loop is configured.
+Development launches mirror combined stdout/stderr to the terminal and a latest-run file: `task dev` → `./tmp/dev.log`, `task dev:mock` → `./tmp/dev-mock.log`, and `task dev:gallery` → `./tmp/dev-gallery.log`. Each launch overwrites its own file, including Cargo build/error output; failures still fail the task. `tmp/` is git-ignored, new logs use restrictive permissions, and logs may contain private debugging context—do not publish them unredacted. This captures console output, not the full in-app Debug history or SQLite archive. Direct executable/Finder launches do not use this Taskfile logging. Only `task dev` loads the optional local `.env` credential file.
 
-With approval, use `python3 scripts/e2e_check.py --allow-gui` on macOS for repeatable native-window, HTTP, restart, budget, arrival and Settings checks; audio is intercepted unless you explicitly add `--allow-audio`. The harness uses an ephemeral fixture `.app` with the production bundle ID, fake `gh` and isolated data. See [results and limits](docs/e2e-verification.md).
+Historical pre-HTTP frozen-source gates passed **544 Rust / 95 Python tests**, formatting and strict Clippy; release/bundle builds, the **ten-run native suite (82 capture checks)** and isolated LaunchServices `--mock` smoke also passed; see [verification status](docs/e2e-verification.md) for evidence and historical results. Publishing and merge status are tracked in Git and PR #2. Prior approval is not standing permission for unrelated disruptive tests. `task test:ui` requires approval and `ALLOW_GUI=1` because it can disrupt the mouse. No watch/relaunch loop is configured.
+
+The live GUI suite now injects an owned loopback HTTP fixture client before boot, with a fixed fake token and no real credential-store/GitHub access. Invalid/missing fixture addresses fail closed; production has no ambient origin override. Non-GUI HTTP, archive and real-App integration checks cover the transport; historical native captures are not proof of its rendered behavior. See [HTTP collection and verification](docs/github-http-collection.md) and [verification status](docs/e2e-verification.md). Native windows still require fresh coordinated approval.
 
 ## GitHub access
 
-Install Rust 1.92+ and `gh`, and use a terminal where the existing `gh` login works. The app makes read-only requests to **github.com**; it never extracts tokens or runs an interactive login. For safe build identification, run the executable with exact `--version` (also available in Debug). This exits before profiles, archive, tray or services are initialized, even alongside `--gallery`/`--mock`. It prints package version, schema-v1 SHA-256 source fingerprint and build configuration, without runtime Git, private paths, usernames or timestamps. The fingerprint covers Cargo manifest/lock, build script, Rust sources, assets and fixtures—not binary bytes or reproducibility. Missing CLI, authentication/SSO, permissions, rate limits, and network failures appear in Settings. It does not fall back to mocks when live access fails.
+Install Rust 1.92+ and configure a GitHub credential in the OS credential store or `GH_TICKER_TOKEN`. The app makes read-only requests directly to **github.com**, without invoking `gh` or running an interactive login. To import an existing `gh` credential once, stop the app and run:
+
+```sh
+gh auth token --hostname github.com | cargo run --locked --offline -- --import-token
+```
+
+The importer reads stdin without echoing it and saves to the OS credential store; no token goes into source, logs, preferences, archive or argv. `gh` may supply an OAuth token, not a PAT. Restart after replacing credentials. See [credential handling and collection coverage](docs/github-http-collection.md). For safe build identification, run the executable with exact `--version` (also available in Debug). This exits before profiles, archive, tray or services are initialized, even alongside `--gallery`/`--mock`. It prints package version, schema-v1 SHA-256 source fingerprint and build configuration, without runtime Git, private paths, usernames or timestamps. The fingerprint covers Cargo manifest/lock, build script, Rust sources, assets and fixtures—not binary bytes or reproducibility. Missing/rejected credentials, unavailable credential stores, authentication/SSO, permissions, rate limits, and network failures appear in Settings. It does not fall back to mocks when live access fails.
 
 Default behavior on the next app launch:
 
 1. Read `GET /user` to identify the active account.
 2. Discover accessible repositories through paginated `GET /user/repos` (owner, collaborator, and organization memberships).
-3. Poll seven direct-resource families for participating, watched repositories using numeric repository-ID routes: branches, pull requests, issues, issue comments, inline review comments, workflow runs and releases.
+3. Poll seven resource families for participating, watched repositories: batch branch heads across up to eight due repositories with GraphQL; keep complete paginated REST fallback for larger/incompatible inventories, and native numeric-ID REST routes for PRs, issues, issue comments, inline review comments, workflow runs and releases. GraphQL replies must match numeric repository identity.
 4. Archive native responses, establish quiet baselines, and display durable resource observations after commit. Supplementary Events responses are raw-only; they do not create live rows, animation or sound.
 
 Resource rows say **Observed** at response receipt time, not storage-retry time or occurrence time. They have no attributed action actor; authors and requested reviewers are not evidence of who caused the latest change. Legacy archived Events and offline examples retain their own occurrence times and actors.
@@ -76,7 +84,7 @@ floating:
   - "dev.killallgit.gh-ticker"
 ```
 
-This assumes Amethyst's default blacklist-style floating rules (`floating-is-blacklist: true`). Reload Amethyst's configuration and use the bundled app instead of an already-running Cargo process. The bundle launcher preserves inherited PATH and adds standard Homebrew locations so Finder launches can find `gh`; it does not read shell profiles, extract credentials or replace existing authentication. The bundle is local/unsigned, not notarized or an installer. Metadata/layout and launcher forwarding have non-GUI coverage. Current native fixtures and a separate real-release LaunchServices `--mock` smoke passed; see [verification status](docs/e2e-verification.md). These checks do not establish the cause of earlier unbundled resizing. Read `scripts/native_bundle_check.py`, then run it with `--allow-gui` only after approval. Literal Finder/live-profile interaction is not claimed; the user canceled `.16`, not verified its OS-key/hover checks. Those unverified limits do not block review and commit of existing work.
+This assumes Amethyst's default blacklist-style floating rules (`floating-is-blacklist: true`). Reload Amethyst's configuration and use the bundled app instead of an already-running Cargo process. The bundle launcher preserves inherited PATH and standard Homebrew locations for other helpers; live GitHub no longer requires `gh` on PATH. It does not read shell profiles or extract credentials. The bundle is local/unsigned, not notarized or an installer. Metadata/layout and launcher forwarding have non-GUI coverage. Historical pre-HTTP native fixtures and a separate real-release LaunchServices `--mock` smoke passed; see [verification status](docs/e2e-verification.md). These checks do not establish the cause of earlier unbundled resizing. Read `scripts/native_bundle_check.py`, then run it with `--allow-gui` only after approval. Literal Finder/live-profile interaction is not claimed; the user canceled `.16`, not verified its OS-key/hover checks. Those unverified limits do not block review and commit of existing work.
 
 ## Non-UI verification
 
@@ -90,7 +98,7 @@ cargo build --offline
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Transport tests use temporary fake `gh` executables; scheduler tests use deterministic clocks and saved responses. They cover subprocess arguments, timeout cleanup, bounded output, pagination, conditional requests, backoff, rate budgets, source cancellation/stale replies, source isolation, settings, and preserved raw payloads.
+Transport tests use isolated loopback HTTP servers; scheduler tests use deterministic clocks and saved responses. They cover sanitized token/header handling, redirects, timeouts, bounded bodies, pagination, conditional requests, backoff, separate REST/GraphQL primary budgets, batching/partial errors, cancellation/stale replies, archive durability, source isolation and settings. An explicit ignored public-network test exercises the configured Rust HTTP/keyring client; see [verification commands](docs/github-http-collection.md#verification).
 
 An explicit real-API check is available **without launching any UI**:
 
@@ -170,17 +178,19 @@ Automatic playback accepts only fresh LIVE resource observations returned by a s
 
 ## Polling bounds and limitations
 
-- Sequential GETs, one in-flight request, and a one-second dispatch deadline preserved across cancellation; the UI thread never waits on `gh`. Manual Refresh is debounced by 500ms. Activity pause preserves retained data and selections.
+- Sequential physical HTTP dispatches (REST GET or GraphQL POST), one in flight, and a shared one-second deadline preserved across cancellation. Credential loading and asynchronous HTTP do not block the UI thread. Manual Refresh is debounced by 500ms. Activity pause preserves retained data and selections.
 - Per-repository/resource-job timing uses the slower of the configured minimum and GitHub's `X-Poll-Interval`.
-- Primary-budget headers pace requests; exhausted budgets wait until reset. Known budget snapshots survive missing headers until their reset; headerless non-304 responses conservatively reduce the cached remaining count. `Retry-After` seconds/HTTP dates and exponential 60s–15min failure backoff are respected. Backoff is conservative across the source. An oversized branch inventory instead receives a stream-local 60-second cooldown plus the normal one-second yield, without pausing healthy streams. Short HTTP 5xx retries preserve the last durably committed comparison while dropping partial pages; an absolute first-retry cutoff also prevents suspension or repeated failures from renewing stale coverage; a dispatch-to-processing/backoff interval reaching 15 minutes, cold start, Refresh, pause, malformed reply or transport error still recovers quietly.
+- Separate REST-core and GraphQL primary-budget gates pace eligible work; an exhausted budget does not prohibit the other protocol. Known budget snapshots survive missing headers until their reset; headerless non-304 responses conservatively reduce the cached remaining count. `Retry-After` seconds/HTTP dates and exponential 60s–15min failure backoff are respected. Backoff is conservative across the source. An oversized branch inventory instead receives a stream-local 60-second cooldown plus the normal one-second yield, without pausing healthy streams. Short HTTP 5xx retries preserve the last durably committed comparison while dropping partial pages; an absolute first-retry cutoff also prevents suspension or repeated failures from renewing stale coverage; a dispatch-to-processing/backoff interval reaching 15 minutes, cold start, Refresh, pause, malformed reply or transport error still recovers quietly.
 - During enforced waits, the expanded footer replaces its ordinary status and the collapsed bar adds status beside the event name: **Resuming in MM:SS** for a known next-attempt deadline, including a later repository/server interval, or **Waiting for GitHub** when reset/retry timing is unknown. This is not a guarantee that GitHub will accept the next request. The existing UI clock updates the text without extra API calls; pause/offline hides it, and refresh/mode changes cannot bypass waits. There is no budget popup or override.
 - HTTP `451` suspends only the affected repository until explicit Refresh; it is not a rate limit. Blocked replies never leak into the stream or sounds.
 - Resource jobs cache ETags per page; `304` reuses that page's native records and requires a cached page. Cache advancement waits for a complete cycle and durable snapshot commit. Supplementary Events retain first-page conditional requests and commit their ETag only after the cycle's pages succeed.
-- Resource routes use `/repositories/{repository_id}/…`. Branch inventories follow at most three 100-record pages and reject an incomplete inventory. Non-branch families accept only the first recent 100 records and do not follow next-page links; requests for non-branch pages beyond page one are rejected. Discovery is capped at 100 repository pages; an incomplete catalog is not applied.
-- `gh` requests time out after 30 seconds; stdout/stderr are bounded. Cancellation kills the subprocess. No shell or token extraction; received event objects are written only to the local SQLite archive below.
+- REST resource routes use `/repositories/{repository_id}/…`. Fallback REST branch inventories follow at most three 100-record pages and reject an incomplete inventory. Non-branch families accept only the first recent 100 records and do not follow next-page links; requests for non-branch pages beyond page one are rejected. Discovery is capped at 100 repository pages; an incomplete catalog is not applied.
+- Direct HTTPS requests time out after 30 seconds and stream at most 16 MiB. Redirects are disabled. Cancellation drops the future; no GitHub subprocess is started. Tokens stay in the OS credential store or injected environment and in-memory authorization headers.
 - Queues and large repository counts can make actual intervals much longer than N seconds. Nothing polls after the app exits.
 - Initial resource polls establish quiet baselines, not an exhaustive history. A clock rollback quietly rebaselines until the retained completed-time high-water mark is reached. First-seen releases use non-draft publication time, not commit `created_at`, for arrival eligibility; draft/null-publication records seed quietly, while later tracked edits/publication transitions can appear as changes. See the [collection contract](PRODUCT.md#collection-archive-and-diagnostics). Submitted reviews and review-thread resolution are not collected. The recent workflow window can miss changes to older runs. No disappearance establishes deletion, and transitions between polls can be missed. Supplementary Events have GitHub's **30-second to 6-hour** latency and **30-day/300-event** cap; these are Events limits, not resource guarantees.
 - Startup/live-mode entry restores the latest **100 mixed activity records** from resource observations and legacy indexed Events, using their respective sort times and stable tie-break keys, not repeated receipts. Search/display rules apply to the loaded page. The background live/subscription cache caps at 2,000 events. Pagination/index internals remain, but Newer/Older, page labels and grouping controls are no longer exposed; history UX redesign is backlog `.8`. Completed discovery hides inaccessible repositories, including an empty catalog, without deleting archive rows.
+
+GraphQL batching currently covers branch inventories only; the other six families retain REST to preserve coverage and meaningful fingerprints. This reduces one part of fan-out, not total request volume eightfold. Physical GraphQL response envelopes are archived once before independent per-stream commits. See [coverage, bounds and rollback](docs/github-http-collection.md).
 
 Direct-resource snapshots expose observed changes, not a complete mutation log. Authored-user feeds, webhooks and archive-wide search/export remain future work. See the [data inventory](docs/github-data-inventory.md) and [request-volume diagnosis](docs/github-request-diagnosis.md).
 

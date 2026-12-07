@@ -530,6 +530,7 @@ impl Check {
                         | AppMessage::AnimationFrame
                         | AppMessage::SoundFinished(..)
                         | AppMessage::GithubReply { .. }
+                        | AppMessage::GraphqlReply { .. }
                 ) {
                     return Task::none();
                 }
@@ -841,7 +842,88 @@ impl Check {
         ])
     }
 }
+fn fixture_client(
+    live: bool,
+    address: Option<&std::ffi::OsStr>,
+) -> Result<Option<gh_ticker::sources::github::client::GithubClient>, &'static str> {
+    match (live, address) {
+        (false, None) => Ok(None),
+        (true, Some(address)) => {
+            #[cfg(debug_assertions)]
+            {
+                let address = address
+                    .to_str()
+                    .and_then(|value| value.parse::<std::net::SocketAddr>().ok())
+                    .ok_or("Fixture HTTP address must be a literal loopback IP and nonzero port")?;
+                gh_ticker::sources::github::client::GithubClient::loopback_fixture(address)
+                    .map(Some)
+                    .map_err(
+                        |_| "Fixture HTTP address/client is invalid; no credential store accessed",
+                    )
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                let _ = address;
+                Err("Live HTTP fixtures require a debug example build")
+            }
+        }
+        _ => Err(
+            "Live fixtures require paired LIVE_FIXTURES and HTTP_ADDR; refusing credential fallback",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod fixture_config_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn rejects_unpaired_unsafe_and_malformed_fixture_inputs_without_side_effects() {
+        assert!(fixture_client(false, None).unwrap().is_none());
+        assert!(fixture_client(true, None).is_err());
+        assert!(fixture_client(false, Some(OsStr::new("127.0.0.1:1234"))).is_err());
+        for address in [
+            "",
+            "localhost:1234",
+            "https://127.0.0.1:1234",
+            "127.0.0.1:0",
+            "0.0.0.0:1234",
+            "192.0.2.1:1234",
+            "[::]:1234",
+            "127.0.0.1:1234/path",
+            "127.0.0.1:1234?token=secret",
+        ] {
+            let error = fixture_client(true, Some(OsStr::new(address))).unwrap_err();
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn only_debug_examples_can_construct_explicit_loopback_clients() {
+        for address in ["127.0.0.1:1234", "[::1]:1234"] {
+            let result = fixture_client(true, Some(OsStr::new(address)));
+            #[cfg(debug_assertions)]
+            assert!(result.unwrap().is_some());
+            #[cfg(not(debug_assertions))]
+            assert!(result.is_err());
+        }
+    }
+}
+
 fn main() -> iced::Result {
+    // Validate and construct the isolated capability before archives, keyrings,
+    // GUI approval or window startup. Production never reads these fixture inputs.
+    let fixture_client = match fixture_client(
+        std::env::var_os("GH_TICKER_UI_LIVE_FIXTURES").is_some(),
+        std::env::var_os("GH_TICKER_UI_HTTP_ADDR").as_deref(),
+    ) {
+        Ok(client) => client,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     if !std::env::args().any(|argument| argument == "--allow-gui") {
         eprintln!(
             "GUI checks are paused. Ask for approval before --allow-gui; these windows can disrupt mouse/focus."
@@ -853,8 +935,8 @@ fn main() -> iced::Result {
         return app::run_gallery();
     }
     iced::daemon(
-        || {
-            let live = std::env::var_os("GH_TICKER_UI_LIVE_FIXTURES").is_some();
+        move || {
+            let live = fixture_client.is_some();
             let mut preferences = Preferences {
                 live_github: live,
                 ..Default::default()
@@ -880,7 +962,11 @@ fn main() -> iced::Result {
                 preferences.window.width = window_layout::MIN_WIDTH;
             }
             let width = preferences.window.width;
-            let (mut app, boot_task) = App::boot(preferences, None, None, archive);
+            let (mut app, boot_task) = if let Some(client) = fixture_client.clone() {
+                App::boot_with_github_client(preferences, None, None, archive, Some(client))
+            } else {
+                App::boot(preferences, None, None, archive)
+            };
             let open_task = app.open_ticker(window::Settings {
                 size: iced::Size::new(width, window_layout::HEIGHT),
                 decorations: false,
