@@ -2,6 +2,7 @@
 
 mod app;
 mod tray;
+mod version_output;
 
 use app::App;
 use gh_ticker::event_archive::EventArchive;
@@ -40,7 +41,10 @@ fn main() -> iced::Result {
     // Route before touching profiles, archives, services, or tray state.
     let mock_mode = match launch_mode(std::env::args().skip(1)) {
         LaunchMode::Version => {
-            println!("{}", gh_ticker::build_identity::description());
+            if let Err(error) = version_output::write(&gh_ticker::build_identity::description()) {
+                eprintln!("Unable to write build identity: {error}");
+                std::process::exit(1);
+            }
             return Ok(());
         }
         LaunchMode::Gallery => {

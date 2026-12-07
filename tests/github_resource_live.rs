@@ -527,6 +527,47 @@ fn short_http_5xx_retry_keeps_durable_comparison_and_emits_change_once() {
 }
 
 #[test]
+fn suspension_after_http_5xx_checks_actual_retry_time_not_predicted_deadline() {
+    for suspension in [100, 895, 900, 937, 1200] {
+        let mut h = Harness::new();
+        h.drain_initial();
+        let r = h.target(ResourceKind::Branches);
+        let failed_at = h.second;
+        h.finish(r, response(503, json!({}), &[]));
+        h.second += suspension;
+        // Other healthy streams can dispatch first and reset global last_dispatch.
+        let r = h.target(ResourceKind::Branches);
+        let retry_age = h.second - failed_at;
+        let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+        assert_eq!(
+            s.baseline,
+            retry_age >= 900,
+            "retry after {retry_age}s must use the original recovery cutoff"
+        );
+    }
+}
+
+#[test]
+fn repeated_http_5xx_does_not_extend_the_original_recovery_cutoff() {
+    let mut h = Harness::new();
+    h.drain_initial();
+    let r = h.target(ResourceKind::Branches);
+    let first_failure = h.second;
+    h.finish(r, response(503, json!({}), &[]));
+    h.second += 100;
+    let r = h.target(ResourceKind::Branches);
+    h.finish(r, response(502, json!({}), &[]));
+    h.second += 800;
+    let r = h.target(ResourceKind::Branches);
+    assert!(h.second - first_failure >= 900);
+    let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+    assert!(
+        s.baseline,
+        "another short retry must not renew stale coverage"
+    );
+}
+
+#[test]
 fn delayed_http_5xx_processing_does_not_hide_a_long_collection_gap() {
     for processing_delay in [0, 800, 840, 901, 2000] {
         let mut h = Harness::new();
