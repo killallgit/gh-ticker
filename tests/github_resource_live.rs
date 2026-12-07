@@ -383,7 +383,10 @@ fn later_page_failure_does_not_publish_or_commit_first_page_etag() {
     assert!(r.endpoint.ends_with("page=1"));
     assert_eq!(r.etag.as_deref(), Some("initial"));
     let s = h.snapshot(r, response(200, json!([]), &[]));
-    assert!(s.baseline);
+    assert!(
+        !s.baseline,
+        "HTTP 5xx drops staging but retains the committed comparison"
+    );
 }
 
 #[test]
@@ -413,6 +416,263 @@ fn branch_cap_is_error_and_never_publishes_partial_inventory() {
     assert_eq!(r.etag, None);
     let s = h.snapshot(r, response(200, json!([]), &[]));
     assert!(s.baseline);
+}
+
+#[test]
+fn oversized_branch_inventory_does_not_back_off_healthy_streams() {
+    let mut h = Harness::new();
+    for page in 1..=3 {
+        let r = h.next().unwrap();
+        assert!(r.endpoint.ends_with(&format!("page={page}")));
+        let completion = h.finish(
+            r,
+            response(
+                200,
+                json!([branch("main")]),
+                &[("link", "<ignored>; rel=\"next\"")],
+            ),
+        );
+        assert!(!matches!(completion, Completion::ResourceSnapshot(_)));
+        h.second += 1;
+    }
+    let retry_at = h.second + 60;
+    let r = h
+        .next()
+        .expect("coverage cap must not impose global backoff");
+    assert_eq!(r.resource_context().unwrap().1, ResourceKind::PullRequests);
+    let s = h.snapshot(r, response(200, empty(ResourceKind::PullRequests), &[]));
+    h.ack(&s);
+    h.second += 1;
+    while h.second < retry_at {
+        if let Some(r) = h.next() {
+            if let Some((_, kind)) = r.resource_context() {
+                assert_ne!(
+                    kind,
+                    ResourceKind::Branches,
+                    "failed stream must retain its local cooldown"
+                );
+                let s = h.snapshot(r, response(200, empty(kind), &[]));
+                h.ack(&s);
+            } else {
+                h.finish(r, response(200, json!([]), &[]));
+            }
+        }
+        h.second += 1;
+    }
+    let r = h.target(ResourceKind::Branches);
+    assert_eq!(
+        r.etag, None,
+        "incomplete branch pages must never become committed cache"
+    );
+    let s = h.snapshot(r, response(200, json!([]), &[]));
+    assert!(s.baseline);
+}
+
+#[test]
+fn short_http_5xx_retry_keeps_durable_comparison_and_emits_change_once() {
+    use gh_ticker::event_archive::EventArchive;
+    for status in [500, 502, 503, 504] {
+        let mut h = Harness::new();
+        let r = h.target(ResourceKind::Branches);
+        let path = std::env::temp_dir().join(format!(
+            "http-recovery-{status}-{}.sqlite3",
+            r.request_key()
+        ));
+        let mut archive = EventArchive::open(&path).unwrap();
+        let s = h.snapshot(
+            r,
+            response(200, json!([branch("main")]), &[("etag", "committed")]),
+        );
+        assert!(
+            archive
+                .commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        h.ack(&s);
+        h.second += 1;
+        let r = h.target(ResourceKind::Branches);
+        h.finish(r, response(status, json!({}), &[]));
+        h.second += 60;
+        let r = h.target(ResourceKind::Branches);
+        assert_eq!(r.etag.as_deref(), Some("committed"));
+        let mut changed = branch("main");
+        changed["commit"]["sha"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let s = h.snapshot(r, response(200, json!([changed]), &[("etag", "recovered")]));
+        assert!(
+            !s.baseline,
+            "short HTTP {status} retry must not swallow the change"
+        );
+        let committed = archive.commit_resource_snapshot(&s).unwrap();
+        assert_eq!(committed.observations.len(), 1);
+        assert!(archive.commit_resource_snapshot(&s).unwrap().replayed);
+        h.ack(&s);
+        h.second += 1;
+        let r = h.target(ResourceKind::Branches);
+        assert_eq!(r.etag.as_deref(), Some("recovered"));
+        let s = h.snapshot(r, response(304, json!(null), &[]));
+        assert!(!s.baseline);
+        assert!(
+            archive
+                .commit_resource_snapshot(&s)
+                .unwrap()
+                .observations
+                .is_empty()
+        );
+        h.ack(&s);
+        drop(archive);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn successful_retry_checks_the_cutoff_at_final_sample_receipt() {
+    for pages in [1, 2] {
+        for (latency, queued) in [(1, false), (20, false), (20, true)] {
+            let mut h = Harness::new();
+            h.drain_initial();
+            let r = h.target(ResourceKind::Branches);
+            let failed_at = h.second;
+            h.finish(r, response(503, json!({}), &[]));
+            h.second += 888;
+            let mut r = h.target(ResourceKind::Branches);
+            if pages == 2 {
+                assert!(matches!(
+                    h.finish(
+                        r,
+                        response(
+                            200,
+                            json!([branch("other")]),
+                            &[("link", "<next>; rel=\"next\"")]
+                        )
+                    ),
+                    Completion::AppliedQuietly
+                ));
+                h.second += 1;
+                r = h.next().unwrap();
+                assert!(r.endpoint.ends_with("page=2"));
+            }
+            assert!(h.second - failed_at < 900, "retry starts within coverage");
+            let early_receipt = h.clock();
+            h.second += latency;
+            let now = h.clock();
+            let received_at = if queued { early_receipt } else { now };
+            let Completion::ResourceSnapshot(s) = h.state.finish_batch_received_at(
+                r,
+                Ok(response(200, json!([branch("main")]), &[])),
+                &mut h.feed,
+                now,
+                received_at,
+            ) else {
+                panic!("expected complete snapshot");
+            };
+            let sampled_age = received_at.monotonic.duration_since(h.base).as_secs() - failed_at;
+            assert_eq!(
+                s.baseline,
+                sampled_age >= 900,
+                "final receipt governs coverage; valid earlier samples stay valid while queued"
+            );
+            assert_eq!(s.records.len(), pages);
+        }
+    }
+}
+
+#[test]
+fn suspension_after_http_5xx_checks_actual_retry_time_not_predicted_deadline() {
+    for suspension in [100, 895, 900, 937, 1200] {
+        let mut h = Harness::new();
+        h.drain_initial();
+        let r = h.target(ResourceKind::Branches);
+        let failed_at = h.second;
+        h.finish(r, response(503, json!({}), &[]));
+        h.second += suspension;
+        // Other healthy streams can dispatch first and reset global last_dispatch.
+        let r = h.target(ResourceKind::Branches);
+        let retry_age = h.second - failed_at;
+        let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+        assert_eq!(
+            s.baseline,
+            retry_age >= 900,
+            "retry after {retry_age}s must use the original recovery cutoff"
+        );
+    }
+}
+
+#[test]
+fn repeated_http_5xx_does_not_extend_the_original_recovery_cutoff() {
+    let mut h = Harness::new();
+    h.drain_initial();
+    let r = h.target(ResourceKind::Branches);
+    let first_failure = h.second;
+    h.finish(r, response(503, json!({}), &[]));
+    h.second += 100;
+    let r = h.target(ResourceKind::Branches);
+    h.finish(r, response(502, json!({}), &[]));
+    h.second += 800;
+    let r = h.target(ResourceKind::Branches);
+    assert!(h.second - first_failure >= 900);
+    let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+    assert!(
+        s.baseline,
+        "another short retry must not renew stale coverage"
+    );
+}
+
+#[test]
+fn delayed_http_5xx_processing_does_not_hide_a_long_collection_gap() {
+    for processing_delay in [0, 800, 840, 901, 2000] {
+        let mut h = Harness::new();
+        h.drain_initial();
+        let r = h.target(ResourceKind::Branches);
+        let received_at = h.clock();
+        h.second += processing_delay;
+        let now = h.clock();
+        assert!(matches!(
+            h.state.finish_batch_received_at(
+                r,
+                Ok(response(503, json!({}), &[])),
+                &mut h.feed,
+                now,
+                received_at,
+            ),
+            Completion::Ignored
+        ));
+        h.second += 60;
+        let r = h.target(ResourceKind::Branches);
+        let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+        assert_eq!(
+            s.baseline,
+            processing_delay + 60 >= 900,
+            "long processing/storage stalls must invalidate coverage before retry timestamps replace the gap"
+        );
+    }
+}
+
+#[test]
+fn cold_or_long_interrupted_http_5xx_recovery_remains_quiet() {
+    for warm in [false, true] {
+        let mut h = Harness::new();
+        if warm {
+            h.drain_initial();
+        }
+        let r = h.target(ResourceKind::Branches);
+        h.finish(
+            r,
+            response(
+                503,
+                json!({}),
+                &[("retry-after", if warm { "2000" } else { "60" })],
+            ),
+        );
+        h.second += if warm { 2000 } else { 60 };
+        let r = h.target(ResourceKind::Branches);
+        let s = h.snapshot(r, response(200, json!([branch("main")]), &[]));
+        assert!(
+            s.baseline,
+            "cold start and actual long dispatch gaps stay quiet"
+        );
+    }
 }
 
 #[test]

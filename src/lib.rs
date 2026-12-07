@@ -1,3 +1,4 @@
+pub mod build_identity;
 pub mod event_archive;
 pub mod event_time;
 pub mod preferences;

@@ -204,6 +204,7 @@ struct ResourceJob {
     cache: Vec<ResourcePage>,
     staged: Vec<ResourcePage>,
     warm: bool,
+    recovery_until: Option<Instant>,
     watched: bool,
     blocked: bool,
     due: Instant,
@@ -213,6 +214,10 @@ struct ResourceJob {
 impl ResourceJob {
     fn rebase(&mut self) {
         self.warm = false;
+        self.recovery_until = None;
+        self.discard_cycle();
+    }
+    fn discard_cycle(&mut self) {
         self.page = 1;
         self.staged.clear();
     }
@@ -342,6 +347,7 @@ impl LiveState {
         // A long storage interruption must leave the next fresh cycle quiet even
         // though moving due/last_finished below hides it from dispatch gap checks.
         job.warm = now.monotonic <= after(pending.sampled_at, Duration::from_secs(900));
+        job.recovery_until = None;
         job.page = 1;
         job.staged.clear();
         job.last_finished = Some(now.monotonic);
@@ -622,6 +628,17 @@ impl LiveState {
         self.reconcile_collection(filters);
         if self.pending.is_some() || self.durable.is_some() || now.monotonic < self.permitted_at {
             return None;
+        }
+        // A short failed cycle may retain its committed comparison, but actual
+        // retry dispatch (not predicted backoff) must respect its original cutoff.
+        // Other streams can reset last_dispatch; they cannot renew this coverage.
+        for job in &mut self.resource_jobs {
+            if job
+                .recovery_until
+                .is_some_and(|until| now.monotonic >= until)
+            {
+                job.rebase();
+            }
         }
         // A stream can be overdue for many rounds while other streams keep
         // collecting. Only treat lateness as a gap when dispatch itself stopped;
@@ -1093,6 +1110,7 @@ impl LiveState {
                         cache: Vec::new(),
                         staged: Vec::new(),
                         warm: false,
+                        recovery_until: None,
                         watched: true,
                         blocked: false,
                         due: now.monotonic,
@@ -1106,7 +1124,14 @@ impl LiveState {
             .retain(|(id, _), _| self.catalog.contains_key(id));
     }
 
-    fn resource_error(&mut self, request: &Request, message: &str, deadline: Instant, now: Clock) {
+    fn resource_error(
+        &mut self,
+        request: &Request,
+        message: &str,
+        deadline: Instant,
+        now: Clock,
+        preserve_until: Option<Instant>,
+    ) {
         if let Some((scope, kind)) = request.resource_context() {
             self.resource_errors.insert(
                 (scope.repository_id, resource_index(kind)),
@@ -1117,7 +1142,16 @@ impl LiveState {
                 .iter_mut()
                 .find(|job| job.scope == scope && job.kind == kind)
             {
-                job.rebase();
+                let recovery_until = preserve_until
+                    .map(|until| job.recovery_until.map_or(until, |prior| prior.min(until)))
+                    .filter(|until| job.warm && deadline < *until);
+                if let Some(until) = recovery_until {
+                    // Discard staging without renewing the first retry's coverage.
+                    job.discard_cycle();
+                    job.recovery_until = Some(until);
+                } else {
+                    job.rebase();
+                }
                 job.last_finished = Some(now.monotonic);
                 // Failed cycles yield to healthy jobs even at the global retry deadline.
                 job.due = after(deadline, Duration::from_secs(1));
@@ -1150,11 +1184,11 @@ impl LiveState {
                 && permission_denied(response))
         {
             self.resource_jobs[index].blocked = true;
-            self.resource_error(request, "GitHub resource unavailable. Stream suspended until explicit refresh; check permissions/SSO.", now.monotonic, now);
+            self.resource_error(request, "GitHub resource unavailable. Stream suspended until explicit refresh; check permissions/SSO.", now.monotonic, now, None);
             return Completion::Ignored;
         }
         if !matches!(response.status, 200 | 304) {
-            self.fail(
+            self.fail_with_resource_recovery(
                 request,
                 &format!(
                     "GitHub HTTP {}. Resource request failed; retrying with backoff.",
@@ -1162,6 +1196,7 @@ impl LiveState {
                 ),
                 retry_after(response, now.wall),
                 now,
+                (500..=599).contains(&response.status),
             );
             return Completion::Ignored;
         }
@@ -1206,11 +1241,14 @@ impl LiveState {
             }
         };
         if *kind == ResourceKind::Branches && *page == 3 && parsed.has_next {
-            self.fail(
+            // This is a stream-local coverage limit, not a transport/rate failure.
+            // Keep rejecting the partial inventory without stalling healthy jobs.
+            self.resource_error(
                 request,
                 "GitHub branch inventory exceeds three pages; incomplete inventory not applied",
-                Duration::ZERO,
+                after(now.monotonic, Duration::from_secs(60)),
                 now,
+                None,
             );
             return Completion::Ignored;
         }
@@ -1258,7 +1296,13 @@ impl LiveState {
                 .iter()
                 .flat_map(|page| page.records.iter().cloned())
                 .collect(),
-            baseline: !job.warm,
+            // A retry can cross its cutoff while in flight, including the final
+            // pagination response. Receipt is the sample; later storage queuing
+            // must not retroactively invalidate an earlier valid sample.
+            baseline: !job.warm
+                || job
+                    .recovery_until
+                    .is_some_and(|until| received_at.monotonic >= until),
         };
         self.durable = Some(DurableSnapshot {
             sampled_at: received_at.monotonic,
@@ -1299,13 +1343,28 @@ impl LiveState {
     }
 
     fn fail(&mut self, request: &Request, message: &str, retry: Duration, now: Clock) {
+        self.fail_with_resource_recovery(request, message, retry, now, false);
+    }
+
+    fn fail_with_resource_recovery(
+        &mut self,
+        request: &Request,
+        message: &str,
+        retry: Duration,
+        now: Clock,
+        preserve_committed: bool,
+    ) {
         self.failures = self.failures.saturating_add(1);
         let seconds = (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900);
         let deadline = after(now.monotonic, retry.max(Duration::from_secs(seconds)));
         self.permitted_at = self.permitted_at.max(deadline);
         self.waiting.get_or_insert(WaitTiming::Known);
         if request.resource_context().is_some() {
-            self.resource_error(request, message, self.permitted_at, now);
+            // Include transport/queued-reply stalls and retain an absolute cutoff
+            // so later suspension/repeated failures cannot conceal a long gap.
+            let recovery_until =
+                preserve_committed.then(|| after(self.last_dispatch, Duration::from_secs(900)));
+            self.resource_error(request, message, self.permitted_at, now, recovery_until);
         } else {
             self.errors
                 .insert(request.kind.error_key(), message.to_owned());
