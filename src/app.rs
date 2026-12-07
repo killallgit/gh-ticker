@@ -815,6 +815,10 @@ impl App {
     }
 
     fn poll_github(&mut self) -> Task<Message> {
+        self.poll_github_at(Clock::now())
+    }
+
+    fn poll_github_at(&mut self, now: Clock) -> Task<Message> {
         if !self.preferences.activity_enabled
             || !self.preferences.live_github
             || self.github_task.is_some()
@@ -830,11 +834,11 @@ impl App {
         let Some(request) = self.github.next_request(
             &self.preferences.github,
             self.preferences.poll_interval,
-            Clock::now(),
+            now,
         ) else {
             return Task::none();
         };
-        self.request_counts.record(&request);
+        self.request_counts.record(&request, now.monotonic);
         self.log_debug(format!(
             "GET {} · {}",
             request.endpoint,
@@ -2393,6 +2397,74 @@ mod tests {
             1
         );
         drop((quiet, effects, app));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn actual_manual_refresh_quietly_advances_state_then_normal_polling_resumes() {
+        use gh_ticker::sources::github::resources::ResourceKind;
+        let (mut app, path) = resource_app("manual-refresh-quiet-proof");
+        let mut second = 4;
+        let initial = next_branch(&mut app, &mut second);
+        let _ = native_reply(&mut app, initial, 200, native_body(ResourceKind::Branches));
+        let branch_body = |sha: char| {
+            let mut rows: serde_json::Value =
+                serde_json::from_slice(&native_body(ResourceKind::Branches)).unwrap();
+            rows[0]["commit"]["sha"] = serde_json::json!(sha.to_string().repeat(40));
+            serde_json::to_vec(&rows).unwrap()
+        };
+        // Refresh currently establishes a quiet baseline by product policy, even
+        // for a healthy stream. Repeated Refresh can therefore absorb changes.
+        for sha in ['c', 'd'] {
+            let epoch = app.github_epoch;
+            let _ = app.update(Message::RefreshGithub);
+            app.refresh_due = Some(Instant::now());
+            let _ = app.update(Message::Tick);
+            assert_eq!(app.github_epoch, epoch + 1);
+            for body in [
+                serde_json::json!({"id":101,"login":"sample-alex"}),
+                serde_json::json!([{"id":201,"full_name":"sample-org/widget-api"}]),
+            ] {
+                second += 2;
+                let discovery = native_request(&mut app, second);
+                assert!(!discovery.is_collection());
+                let _ = native_reply(&mut app, discovery, 200, serde_json::to_vec(&body).unwrap());
+            }
+            second += 65;
+            let request = next_branch(&mut app, &mut second);
+            let _ = native_reply(&mut app, request, 200, branch_body(sha));
+            assert_eq!(archive_count(&path, "resource_observation_history"), 0);
+            assert!(app.arrivals.is_empty());
+            assert!(app.collapsed_notice.is_none());
+            assert!(!app.sound_playing);
+            let db = rusqlite::Connection::open(&path).unwrap();
+            let kind = serde_json::to_string(&ResourceKind::Branches).unwrap();
+            let baseline: bool = db.query_row(
+                "SELECT baseline FROM resource_committed_snapshots WHERE kind=?1 ORDER BY rowid DESC LIMIT 1",
+                [&kind], |row| row.get(0),
+            ).unwrap();
+            assert!(baseline);
+            let updated: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM resource_state WHERE kind=?1 AND record_json LIKE ?2",
+                    rusqlite::params![kind, format!("%{}%", sha.to_string().repeat(40))],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "quiet changes still advance durable state");
+        }
+        second += 65;
+        let unchanged = next_branch(&mut app, &mut second);
+        let _ = native_reply(&mut app, unchanged, 200, branch_body('d'));
+        assert_eq!(archive_count(&path, "resource_observation_history"), 0);
+        second += 65;
+        let changed = next_branch(&mut app, &mut second);
+        let effects = native_reply(&mut app, changed, 200, branch_body('e'));
+        assert_eq!(archive_count(&path, "resource_observation_history"), 1);
+        assert_eq!(app.arrivals.len(), 1);
+        assert!(app.collapsed_notice.is_some());
+        assert!(app.sound_playing);
+        drop((effects, app)); // Returned tasks never execute transport or audio.
         std::fs::remove_file(path).unwrap();
     }
 
@@ -5892,6 +5964,12 @@ mod tests {
                 .contains("account / discovery: 1")
         );
         assert!(app.request_counts.summary().contains("polling: 0"));
+        assert!(
+            app.request_counts
+                .polling_activity(Instant::now())
+                .0
+                .contains("no dispatches")
+        );
         let _ = app.poll_github(); // transport already running
         let _ = app.update(Message::ClearDebug);
         assert!(
@@ -5904,7 +5982,7 @@ mod tests {
         let (mut app, path) = resource_app("debug-request-counts");
         let request = native_request(&mut app, 4);
         assert!(request.is_collection());
-        app.request_counts.record(&request);
+        app.request_counts.record(&request, Instant::now());
         assert!(app.request_counts.summary().contains("polling: 1"));
         assert!(
             app.request_counts
@@ -5913,6 +5991,59 @@ mod tests {
         );
         let _ = app.update(Message::RefreshGithub);
         assert!(app.request_counts.summary().contains("polling: 1"));
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn debug_polling_indicator_only_advances_at_the_collection_dispatch_boundary() {
+        let (mut app, path) = resource_app("debug-polling-indicator");
+        let initial = app.request_counts.polling_activity(Instant::now());
+        assert!(!initial.1);
+        assert!(initial.0.contains("no dispatches"));
+        let base = Clock::now();
+        let dispatched_at = Clock {
+            monotonic: base.monotonic + Duration::from_secs(4),
+            wall: base.wall + Duration::from_secs(4),
+        };
+        let task = app.poll_github_at(dispatched_at);
+        assert!(app.github_task.is_some());
+        assert!(
+            app.github
+                .inflight_endpoint()
+                .unwrap()
+                .starts_with("/repositories/")
+        );
+        let dispatched = app.request_counts.polling_activity(dispatched_at.monotonic);
+        assert_eq!(
+            dispatched,
+            ("Latest polling dispatch #1 · 0s ago".into(), true)
+        );
+        let _ = app.poll_github_at(dispatched_at); // in flight, not another dispatch
+        let _ = app.update(Message::ClearDebug);
+        let _ = app.update(Message::Debug);
+        let _ = app.update(Message::CloseDebug);
+        let _ = app.update(Message::RefreshGithub); // scheduling is not dispatch
+        assert_eq!(
+            app.request_counts.polling_activity(dispatched_at.monotonic),
+            dispatched
+        );
+        let later = dispatched_at.monotonic + Duration::from_secs(2);
+        assert_eq!(
+            app.request_counts.polling_activity(later),
+            ("Latest polling dispatch #1 · 2s ago".into(), false)
+        );
+        let discovery = LiveState::for_app(base)
+            .next_request(&app.preferences.github, app.preferences.poll_interval, base)
+            .unwrap();
+        assert!(!discovery.is_collection());
+        app.request_counts.record(&discovery, later);
+        assert_eq!(
+            app.request_counts.polling_activity(later),
+            ("Latest polling dispatch #1 · 2s ago".into(), false),
+            "discovery must not restart the polling highlight or age"
+        );
+        drop(task); // Never execute the transport in this offline regression.
         drop(app);
         std::fs::remove_file(path).unwrap();
     }

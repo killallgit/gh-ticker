@@ -1,5 +1,13 @@
 # Native windows and event-delivery verification
 
+## Actual polling-dispatch indicator (gh-ticker-7rs.23)
+
+Offline gates: **578 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Existing independent Debug gains one pinned 32px latest-polling-dispatch sequence/age line. Its blue highlight lasts 500ms after an app collection dispatch; the identity/age remain afterward. No additional window, main-ticker chrome, setting or persistence. Discovery, replies and UI ticks cannot create a polling pulse. Clear log, Refresh scheduling and Debug close/reopen retain state without restarting it; app restart resets it. This indicates application dispatch, not confirmed network transport, successful response, activity observation or quota charging.
+
+Deterministic tests cover empty/fresh/exact-expiry/later-dispatch states, constant indicator height at minimum/default Debug widths including a saturated sequence and aged timestamp, and the actual collection-dispatch hook with dropped transport tasks. An in-flight attempt, Clear log, Debug reopening, Refresh scheduling and later discovery do not advance the polling identity or reset its age. Existing response/window/privacy suites remain in the all-target gate. No native GUI/hover, live API or audio run was performed for this slice.
+
+Separately, the new actual-App quiet-Refresh proof for gh-ticker-7rs.25 verifies two changed Refresh baselines advance durable branch state without observations/effects, an unchanged ordinary sample stays quiet, and a later ordinary change produces exactly one observation/arrival. This documents current policy, not a fix for the unidentified user-runtime incident; see [current diagnosis](github-request-diagnosis.md#current-investigation-gh-ticker-7rs25-2026-12-07).
+
 ## Activity age window (gh-ticker-7rs.30)
 
 Offline gates: **570 all-target Rust tests, 95 Python tests, formatting and warnings-denied Clippy**. Activity defaults to the last 24 hours; a small right-aligned Show All / Hide Older text button beneath the filter input toggles only the age limit. Existing search/display filters still apply; storage, collection, arrivals and saved preferences are unchanged. Session-only (restart restores 24h). Ordering timestamp is authoritative for legacy events and resource observations; boundary inclusive, unknown age not assumed old.

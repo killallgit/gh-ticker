@@ -3,23 +3,41 @@ use iced::{
     widget::{button, column, container, row, scrollable, svg, text},
 };
 
+use std::time::{Duration, Instant};
+
 use super::{App, Clock, Message, Request};
 
 #[derive(Default)]
 pub(super) struct RequestCounts {
     polling: u64,
     discovery: u64,
+    last_polling_dispatch: Option<Instant>,
 }
 
 impl RequestCounts {
     // Count at the transport dispatch boundary, never from ticks, replies or log lines.
-    pub(super) fn record(&mut self, request: &Request) {
-        let count = if request.is_collection() {
-            &mut self.polling
+    pub(super) fn record(&mut self, request: &Request, now: Instant) {
+        if request.is_collection() {
+            self.polling = self.polling.saturating_add(1);
+            self.last_polling_dispatch = Some(now);
         } else {
-            &mut self.discovery
+            self.discovery = self.discovery.saturating_add(1);
+        }
+    }
+
+    pub(super) fn polling_activity(&self, now: Instant) -> (String, bool) {
+        let Some(dispatched_at) = self.last_polling_dispatch else {
+            return ("Polling · no dispatches this session".into(), false);
         };
-        *count = count.saturating_add(1);
+        let elapsed = now.saturating_duration_since(dispatched_at);
+        (
+            format!(
+                "Latest polling dispatch #{} · {}s ago",
+                self.polling,
+                elapsed.as_secs()
+            ),
+            elapsed < Duration::from_millis(500),
+        )
     }
 
     pub(super) fn summary(&self) -> String {
@@ -48,6 +66,24 @@ fn inflight(value: &str) -> Element<'_, Message> {
         .spacing(4),
     )
     .height(64)
+    .width(Length::Fill)
+    .into()
+}
+
+fn polling_activity(counts: &RequestCounts, now: Instant) -> Element<'static, Message> {
+    let (label, recent) = counts.polling_activity(now);
+    container(
+        text(label)
+            .size(12)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(if recent {
+                Color::from_rgb8(126, 192, 255)
+            } else {
+                Color::from_rgb8(173, 191, 210)
+            }),
+    )
+    .center_y(32)
     .width(Length::Fill)
     .into()
 }
@@ -189,6 +225,7 @@ impl App {
             column![
                 header,
                 status,
+                polling_activity(&self.request_counts, now.monotonic),
                 inflight(current),
                 scrollable(contents).height(Length::Fill)
             ]
@@ -214,6 +251,66 @@ mod tests {
         Size,
         advanced::{layout, widget::Tree},
     };
+
+    #[test]
+    fn polling_indicator_has_a_brief_highlight_and_retains_dispatch_identity() {
+        let now = Instant::now();
+        let mut counts = RequestCounts::default();
+        assert_eq!(
+            counts.polling_activity(now),
+            ("Polling · no dispatches this session".into(), false)
+        );
+        counts.polling = 1;
+        counts.last_polling_dispatch = Some(now);
+        assert_eq!(
+            counts.polling_activity(now + Duration::from_millis(499)),
+            ("Latest polling dispatch #1 · 0s ago".into(), true)
+        );
+        assert_eq!(
+            counts.polling_activity(now + Duration::from_millis(500)),
+            ("Latest polling dispatch #1 · 0s ago".into(), false)
+        );
+        assert_eq!(
+            counts.polling_activity(now + Duration::from_secs(8)),
+            ("Latest polling dispatch #1 · 8s ago".into(), false)
+        );
+        counts.polling = 2;
+        counts.last_polling_dispatch = Some(now + Duration::from_secs(9));
+        assert_eq!(
+            counts.polling_activity(now + Duration::from_secs(9)),
+            ("Latest polling dispatch #2 · 0s ago".into(), true)
+        );
+    }
+
+    #[test]
+    fn polling_indicator_height_is_stable_before_during_and_after_dispatch() {
+        let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+        let now = Instant::now();
+        for width in [504.0, 744.0] {
+            for counts in [
+                RequestCounts::default(),
+                RequestCounts {
+                    polling: 1,
+                    last_polling_dispatch: Some(now),
+                    ..Default::default()
+                },
+                RequestCounts {
+                    polling: u64::MAX,
+                    last_polling_dispatch: Some(now - Duration::from_secs(86_400)),
+                    ..Default::default()
+                },
+            ] {
+                let mut element = polling_activity(&counts, now);
+                let mut tree = Tree::new(&element);
+                let node = element.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
+                );
+                assert_eq!(node.size(), Size::new(width, 32.0));
+            }
+        }
+    }
 
     #[test]
     fn inflight_height_is_stable_for_idle_and_long_requests() {
