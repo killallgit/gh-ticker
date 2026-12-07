@@ -6,6 +6,16 @@ This document preserves the earlier `gh-ticker-7rs.1/.2` **Events-primary** insp
 
 The current collector polls seven native resource families using existing `gh` authentication and numeric repository-ID routes. Supplementary Events are now raw-only. Watching is implemented separately from participation/display; inline Filters/Settings share the primary window, and ordinary footer counts/source text and visible pager/grouping controls are removed. The historical Events-only fan-out arithmetic is not a current demand measurement or a full cost model for seven resource jobs plus supplementary requests. See [current inventory](github-data-inventory.md), [product behavior](../PRODUCT.md) and [current verification status](e2e-verification.md).
 
+## Current investigation (gh-ticker-7rs.25, 2026-12-07)
+
+The current missing-update report is not reproduced against an identified user build. No private runtime archive/profile, live API or native GUI was inspected for this follow-up.
+
+- Seven resource streams per watched repository can saturate the one-second global dispatch floor even with a 60-second per-stream minimum. Synthetic empty-response probes with 9 repositories stayed continuously busy; a 165-repository fixture required roughly 19 minutes for its first warm branch revisit. These are fixture sizes, not current account measurements. Initial resource samples are quiet; busy requests alone do not imply new ticker observations.
+- The actual App's debounced **Refresh** cancels/rebaselines resource streams before rediscovery. Unlike a direct scheduler-only `LiveState::refresh()`, this intentionally follows the current product's quiet Refresh-baseline policy. Repeated Refresh can absorb changes into durable state without ticker rows or sound; an unchanged revisit cannot recreate those suppressed transitions.
+- `actual_manual_refresh_quietly_advances_state_then_normal_polling_resumes` exercises the real `RefreshGithub → Tick` path using public synthetic data: two changed Refresh baselines update stored branch state with zero observations/effects, an unchanged ordinary sample stays quiet, and a subsequent changed ordinary sample produces exactly one observation/arrival. Returned transport/audio tasks are never executed.
+
+Do not remove App-level rebaselining as an unqualified fix: preserving healthy warm streams across manual Refresh would change the documented product/integration policy. Resolving the reported incident still needs build identity and bounded Debug metadata (collection/source status, watched streams, response codes, baseline/refresh timing), not credentials or response bodies. The separate Debug polling indicator identifies actual application dispatches, not successful responses, new observations or quota charges.
+
 ## Historical observations
 
 The reported symptom is continuous requests and frequent budget exhaustion. The
