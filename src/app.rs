@@ -1384,9 +1384,16 @@ impl App {
             .last()
             .is_some_and(|(_, since)| since.elapsed() >= Duration::from_secs(1))
         {
-            // Accept compositor constraints instead of repeatedly fighting its chosen size.
             self.requested_sizes.clear();
-            self.remember_user_size(self.actual_size);
+            let target = self.target_size();
+            // A coalesced/no-op resize may have no acknowledgement. Matching
+            // geometry is not a manual size and must keep automatic height.
+            if (target.width - self.actual_size.width).abs() > 1.0
+                || (target.height - self.actual_size.height).abs() > 1.0
+            {
+                // Accept actual compositor constraints instead of fighting its size.
+                self.remember_user_size(self.actual_size);
+            }
             return Task::none();
         }
         if !self.requested_sizes.is_empty() {
@@ -4865,6 +4872,46 @@ mod tests {
         assert!(app.requested_sizes.is_empty());
         assert!(app.preferences.window.height.is_none());
         assert!(app.preferences.settings_window.height.is_none());
+    }
+
+    #[test]
+    fn expired_no_op_resize_after_settings_back_preserves_automatic_height() {
+        let mut app = app();
+        app.window = Some(window::Id::unique());
+        app.actual_size = app.target_size();
+        assert!(app.preferences.window.height.is_none());
+        let _ = app.update(Message::Settings);
+        let _ = app.update(Message::Back);
+        assert_eq!(app.actual_size, app.target_size());
+        assert!(!app.requested_sizes.is_empty());
+        for (_, since) in &mut app.requested_sizes {
+            *since = Instant::now() - Duration::from_secs(2);
+        }
+        let _ = app.auto_fit(); // Native no-op/coalesced resizes need not send an acknowledgement.
+        assert!(app.requested_sizes.is_empty());
+        assert!(app.preferences.window.height.is_none());
+        assert!(app.preferences.settings_window.height.is_none());
+        assert!(app.save_due.is_none());
+        app.layout
+            .record(Surface::Stream, ContentPart::Toolbar, 50.0);
+        app.layout
+            .record(Surface::Stream, ContentPart::Body, 1000.0);
+        assert!(app.target_size().height > app.actual_size.height);
+    }
+
+    #[test]
+    fn expired_mismatched_resize_still_accepts_compositor_constraints() {
+        let mut app = app();
+        app.window = Some(window::Id::unique());
+        let requested = app.target_size();
+        app.actual_size = Size::new(requested.width - 25.0, requested.height - 25.0);
+        app.requested_sizes
+            .push((requested, Instant::now() - Duration::from_secs(2)));
+        let _ = app.auto_fit();
+        assert!(app.requested_sizes.is_empty());
+        assert_eq!(app.preferences.window.width, app.actual_size.width);
+        assert_eq!(app.preferences.window.height, Some(app.actual_size.height));
+        assert!(app.save_due.is_some());
     }
 
     #[test]

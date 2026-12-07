@@ -213,6 +213,9 @@ struct ResourceJob {
 impl ResourceJob {
     fn rebase(&mut self) {
         self.warm = false;
+        self.discard_cycle();
+    }
+    fn discard_cycle(&mut self) {
         self.page = 1;
         self.staged.clear();
     }
@@ -1106,7 +1109,14 @@ impl LiveState {
             .retain(|(id, _), _| self.catalog.contains_key(id));
     }
 
-    fn resource_error(&mut self, request: &Request, message: &str, deadline: Instant, now: Clock) {
+    fn resource_error(
+        &mut self,
+        request: &Request,
+        message: &str,
+        deadline: Instant,
+        now: Clock,
+        preserve_committed: bool,
+    ) {
         if let Some((scope, kind)) = request.resource_context() {
             self.resource_errors.insert(
                 (scope.repository_id, resource_index(kind)),
@@ -1117,7 +1127,13 @@ impl LiveState {
                 .iter_mut()
                 .find(|job| job.scope == scope && job.kind == kind)
             {
-                job.rebase();
+                if preserve_committed {
+                    // A transient HTTP failure invalidates staging, not the last
+                    // durably acknowledged comparison. Cold jobs stay cold.
+                    job.discard_cycle();
+                } else {
+                    job.rebase();
+                }
                 job.last_finished = Some(now.monotonic);
                 // Failed cycles yield to healthy jobs even at the global retry deadline.
                 job.due = after(deadline, Duration::from_secs(1));
@@ -1150,11 +1166,11 @@ impl LiveState {
                 && permission_denied(response))
         {
             self.resource_jobs[index].blocked = true;
-            self.resource_error(request, "GitHub resource unavailable. Stream suspended until explicit refresh; check permissions/SSO.", now.monotonic, now);
+            self.resource_error(request, "GitHub resource unavailable. Stream suspended until explicit refresh; check permissions/SSO.", now.monotonic, now, false);
             return Completion::Ignored;
         }
         if !matches!(response.status, 200 | 304) {
-            self.fail(
+            self.fail_with_resource_recovery(
                 request,
                 &format!(
                     "GitHub HTTP {}. Resource request failed; retrying with backoff.",
@@ -1162,6 +1178,7 @@ impl LiveState {
                 ),
                 retry_after(response, now.wall),
                 now,
+                (500..=599).contains(&response.status),
             );
             return Completion::Ignored;
         }
@@ -1206,11 +1223,14 @@ impl LiveState {
             }
         };
         if *kind == ResourceKind::Branches && *page == 3 && parsed.has_next {
-            self.fail(
+            // This is a stream-local coverage limit, not a transport/rate failure.
+            // Keep rejecting the partial inventory without stalling healthy jobs.
+            self.resource_error(
                 request,
                 "GitHub branch inventory exceeds three pages; incomplete inventory not applied",
-                Duration::ZERO,
+                after(now.monotonic, Duration::from_secs(60)),
                 now,
+                false,
             );
             return Completion::Ignored;
         }
@@ -1299,13 +1319,34 @@ impl LiveState {
     }
 
     fn fail(&mut self, request: &Request, message: &str, retry: Duration, now: Clock) {
+        self.fail_with_resource_recovery(request, message, retry, now, false);
+    }
+
+    fn fail_with_resource_recovery(
+        &mut self,
+        request: &Request,
+        message: &str,
+        retry: Duration,
+        now: Clock,
+        preserve_committed: bool,
+    ) {
         self.failures = self.failures.saturating_add(1);
         let seconds = (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900);
         let deadline = after(now.monotonic, retry.max(Duration::from_secs(seconds)));
         self.permitted_at = self.permitted_at.max(deadline);
         self.waiting.get_or_insert(WaitTiming::Known);
         if request.resource_context().is_some() {
-            self.resource_error(request, message, self.permitted_at, now);
+            // Include transport/queued-reply stalls as well as future backoff.
+            // Otherwise replacing due/last_finished would conceal a long gap.
+            let short_retry =
+                self.permitted_at < after(self.last_dispatch, Duration::from_secs(900));
+            self.resource_error(
+                request,
+                message,
+                self.permitted_at,
+                now,
+                preserve_committed && short_retry,
+            );
         } else {
             self.errors
                 .insert(request.kind.error_key(), message.to_owned());

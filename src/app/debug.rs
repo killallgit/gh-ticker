@@ -212,6 +212,8 @@ impl App {
         contents = contents
             .push(text("Window geometry").size(15))
             .push(detail(self.debug_geometry()))
+            .push(text("Build identity").size(15))
+            .push(detail(gh_ticker::build_identity::description()))
             .push(text(format!("Recent request log · {} / 100 records · newest first", self.debug_log.len())).size(15))
             .push(detail("Metadata only. Request totals above survive Clear log and Refresh; they reset when the app restarts. Dispatched requests are not the same as charged GitHub quota."));
         if self.debug_log.is_empty() {
@@ -251,6 +253,24 @@ mod tests {
         Size,
         advanced::{layout, widget::Tree},
     };
+
+    #[test]
+    fn build_identity_wraps_within_minimum_debug_width() {
+        let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+        for width in [504.0, 744.0] {
+            let mut element = detail(gh_ticker::build_identity::description());
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
+            );
+            assert_eq!(node.size().width, width);
+            assert!(node.size().height.is_finite());
+            assert!(node.size().height > 0.0);
+            assert!(node.size().height < 300.0);
+        }
+    }
 
     #[test]
     fn polling_indicator_has_a_brief_highlight_and_retains_dispatch_identity() {

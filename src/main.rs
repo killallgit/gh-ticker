@@ -15,23 +15,34 @@ use std::sync::{Arc, Mutex};
 enum LaunchMode {
     App { mock: bool },
     Gallery,
+    Version,
 }
 
 fn launch_mode(arguments: impl IntoIterator<Item = impl AsRef<str>>) -> LaunchMode {
     let mut mock = false;
+    let mut gallery = false;
     for argument in arguments {
         match argument.as_ref() {
-            "--gallery" => return LaunchMode::Gallery,
+            "--version" => return LaunchMode::Version,
+            "--gallery" => gallery = true,
             "--mock" => mock = true,
             _ => {}
         }
     }
-    LaunchMode::App { mock }
+    if gallery {
+        LaunchMode::Gallery
+    } else {
+        LaunchMode::App { mock }
+    }
 }
 
 fn main() -> iced::Result {
     // Route before touching profiles, archives, services, or tray state.
     let mock_mode = match launch_mode(std::env::args().skip(1)) {
+        LaunchMode::Version => {
+            println!("{}", gh_ticker::build_identity::description());
+            return Ok(());
+        }
         LaunchMode::Gallery => {
             #[cfg(debug_assertions)]
             return app::run_gallery();
@@ -138,6 +149,24 @@ mod tests {
             vec!["--gallery", "--mock"],
         ] {
             assert_eq!(launch_mode(arguments), LaunchMode::Gallery);
+        }
+    }
+
+    #[test]
+    fn exact_version_takes_precedence_over_every_startup_route() {
+        for arguments in [
+            vec!["--version"],
+            vec!["--version", "--gallery", "--mock"],
+            vec!["--version", "--mock", "--gallery"],
+            vec!["--gallery", "--version", "--mock"],
+            vec!["--mock", "--version", "--gallery"],
+            vec!["--gallery", "--mock", "--version"],
+            vec!["--mock", "--gallery", "--version"],
+        ] {
+            assert_eq!(launch_mode(arguments), LaunchMode::Version);
+        }
+        for argument in ["--version-check", "--version=1", "version", "-V"] {
+            assert_eq!(launch_mode([argument]), LaunchMode::App { mock: false });
         }
     }
 
