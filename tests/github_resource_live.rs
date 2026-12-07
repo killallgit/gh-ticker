@@ -527,6 +527,58 @@ fn short_http_5xx_retry_keeps_durable_comparison_and_emits_change_once() {
 }
 
 #[test]
+fn successful_retry_checks_the_cutoff_at_final_sample_receipt() {
+    for pages in [1, 2] {
+        for (latency, queued) in [(1, false), (20, false), (20, true)] {
+            let mut h = Harness::new();
+            h.drain_initial();
+            let r = h.target(ResourceKind::Branches);
+            let failed_at = h.second;
+            h.finish(r, response(503, json!({}), &[]));
+            h.second += 888;
+            let mut r = h.target(ResourceKind::Branches);
+            if pages == 2 {
+                assert!(matches!(
+                    h.finish(
+                        r,
+                        response(
+                            200,
+                            json!([branch("other")]),
+                            &[("link", "<next>; rel=\"next\"")]
+                        )
+                    ),
+                    Completion::AppliedQuietly
+                ));
+                h.second += 1;
+                r = h.next().unwrap();
+                assert!(r.endpoint.ends_with("page=2"));
+            }
+            assert!(h.second - failed_at < 900, "retry starts within coverage");
+            let early_receipt = h.clock();
+            h.second += latency;
+            let now = h.clock();
+            let received_at = if queued { early_receipt } else { now };
+            let Completion::ResourceSnapshot(s) = h.state.finish_batch_received_at(
+                r,
+                Ok(response(200, json!([branch("main")]), &[])),
+                &mut h.feed,
+                now,
+                received_at,
+            ) else {
+                panic!("expected complete snapshot");
+            };
+            let sampled_age = received_at.monotonic.duration_since(h.base).as_secs() - failed_at;
+            assert_eq!(
+                s.baseline,
+                sampled_age >= 900,
+                "final receipt governs coverage; valid earlier samples stay valid while queued"
+            );
+            assert_eq!(s.records.len(), pages);
+        }
+    }
+}
+
+#[test]
 fn suspension_after_http_5xx_checks_actual_retry_time_not_predicted_deadline() {
     for suspension in [100, 895, 900, 937, 1200] {
         let mut h = Harness::new();

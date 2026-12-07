@@ -1296,7 +1296,13 @@ impl LiveState {
                 .iter()
                 .flat_map(|page| page.records.iter().cloned())
                 .collect(),
-            baseline: !job.warm,
+            // A retry can cross its cutoff while in flight, including the final
+            // pagination response. Receipt is the sample; later storage queuing
+            // must not retroactively invalidate an earlier valid sample.
+            baseline: !job.warm
+                || job
+                    .recovery_until
+                    .is_some_and(|until| received_at.monotonic >= until),
         };
         self.durable = Some(DurableSnapshot {
             sampled_at: received_at.monotonic,
