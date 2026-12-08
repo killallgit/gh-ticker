@@ -253,7 +253,7 @@ fn session_key() -> String {
     )
 }
 
-/// One request at a time; all scheduling is testable without invoking gh or a window.
+/// One HTTP dispatch at a time; scheduling is testable without a network or window.
 #[derive(Debug)]
 pub struct LiveState {
     pub account: Option<Actor>,
@@ -270,6 +270,11 @@ pub struct LiveState {
     catalog: BTreeMap<u64, Repository>,
     polls: BTreeMap<u64, Poll>,
     pending: Option<Request>,
+    graphql_pending: BTreeMap<u64, Request>,
+    graphql_outstanding: BTreeSet<String>,
+    graphql_rest_only: BTreeSet<u64>,
+    graphql_permitted_at: Instant,
+    rest_permitted_at: Instant,
     discard_sequence: Option<u64>,
     sequence: u64,
     permitted_at: Instant,
@@ -297,6 +302,11 @@ impl LiveState {
             catalog: BTreeMap::new(),
             polls: BTreeMap::new(),
             pending: None,
+            graphql_pending: BTreeMap::new(),
+            graphql_outstanding: BTreeSet::new(),
+            graphql_rest_only: BTreeSet::new(),
+            graphql_permitted_at: now.monotonic,
+            rest_permitted_at: now.monotonic,
             discard_sequence: None,
             sequence: 0,
             permitted_at: now.monotonic,
@@ -319,6 +329,7 @@ impl LiveState {
     /// Mark a coverage gap (for example source resume), without restoring a persisted ETag.
     pub fn rebase_all_resource_streams(&mut self) {
         self.durable = None;
+        self.graphql_pending.clear();
         if let Some(request) = &self.pending
             && request.resource_context().is_some()
         {
@@ -357,6 +368,11 @@ impl LiveState {
 
     /// Stop applying unwatched event replies, but keep draining them for transport accounting.
     pub fn reconcile_collection(&mut self, filters: &Filters) {
+        self.graphql_pending.retain(|_, request| {
+            request.resource_context().is_some_and(|(scope, _)| {
+                filters.repository_watched(scope.repository_id, &scope.repository_name)
+            })
+        });
         for (&id, poll) in &mut self.polls {
             if !filters.repository_watched(id, &poll.name.0) {
                 if let Some(request) = &self.pending
@@ -400,6 +416,8 @@ impl LiveState {
     /// Explicit refresh permits retrying blocked repositories, but never bypasses global deadlines.
     pub fn refresh(&mut self) {
         self.durable = None;
+        self.graphql_pending.clear();
+        self.graphql_rest_only.clear();
         self.resource_errors.clear();
         for id in std::mem::take(&mut self.events_disabled) {
             self.errors.remove(&Some(id));
@@ -466,6 +484,9 @@ impl LiveState {
 
     /// Read-only request metadata. Does not schedule work or expose ETag values.
     pub fn inflight_endpoint(&self) -> Option<&str> {
+        if !self.graphql_pending.is_empty() {
+            return Some("/graphql (branch inventories)");
+        }
         self.pending
             .as_ref()
             .map(|request| request.endpoint.as_str())
@@ -486,7 +507,13 @@ impl LiveState {
                     .as_millis()
             ),
             format!(
-                "Budget reset (Unix seconds): {reset} · server and stream intervals may delay requests further"
+                "Budget reset (Unix seconds): {reset} (REST core) · REST primary gate: {} ms · GraphQL primary gate: {} ms · server and stream intervals may delay requests further",
+                self.rest_permitted_at
+                    .saturating_duration_since(now.monotonic)
+                    .as_millis(),
+                self.graphql_permitted_at
+                    .saturating_duration_since(now.monotonic)
+                    .as_millis()
             ),
             format!(
                 "Resource streams: {} · watched: {} · suspended streams: {}",
@@ -508,7 +535,16 @@ impl LiveState {
 
     pub fn debug_summary(&self, now: Clock) -> String {
         let inflight = self.pending.as_ref().map_or_else(
-            || "none".to_owned(),
+            || {
+                if self.graphql_pending.is_empty() {
+                    "none".to_owned()
+                } else {
+                    format!(
+                        "POST /graphql ({} branch samples reserved)",
+                        self.graphql_pending.len()
+                    )
+                }
+            },
             |request| format!("{:?} {}", request.kind, request.endpoint),
         );
         let blocked = self
@@ -532,7 +568,7 @@ impl LiveState {
             (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900)
         };
         format!(
-            "status: {}\ninflight: {inflight}\nrepositories: {} queued: {} paginating: {paginating} blocked: {blocked}\nnext_global_delay_ms: {} rate_remaining: {:?} rate_reset_unix: {:?}\ncached_etags: {cached} retry_interval_secs: {retry}",
+            "status: {}\ninflight: {inflight}\nrepositories: {} queued: {} paginating: {paginating} blocked: {blocked}\nnext_global_delay_ms: {} rate_remaining: {:?} rate_reset_unix: {:?}\nnext_rest_delay_ms: {} next_graphql_delay_ms: {}\ncached_etags: {cached} retry_interval_secs: {retry}",
             self.status(),
             self.polls.len(),
             self.polls.len() - blocked,
@@ -541,6 +577,12 @@ impl LiveState {
                 .as_millis(),
             self.rate_remaining,
             self.rate_reset,
+            self.rest_permitted_at
+                .saturating_duration_since(now.monotonic)
+                .as_millis(),
+            self.graphql_permitted_at
+                .saturating_duration_since(now.monotonic)
+                .as_millis(),
         )
     }
 
@@ -551,13 +593,15 @@ impl LiveState {
         interval: PollInterval,
         now: Clock,
     ) -> Option<String> {
-        if self.pending.is_some() || self.durable.is_some() {
+        if self.pending.is_some() || !self.graphql_pending.is_empty() || self.durable.is_some() {
             return None;
         }
         let timing = self.waiting?;
         let resume_at = match self.discovery {
             Discovery::Stopped => return None,
-            Discovery::Account | Discovery::Repositories(_) => self.permitted_at,
+            Discovery::Account | Discovery::Repositories(_) => {
+                self.permitted_at.max(self.rest_permitted_at)
+            }
             Discovery::Complete => self.permitted_at.max(
                 self.polls
                     .iter()
@@ -571,6 +615,7 @@ impl LiveState {
                         } else {
                             interval
                         })
+                        .max(self.rest_permitted_at)
                     })
                     .chain(
                         self.resource_jobs
@@ -583,7 +628,17 @@ impl LiveState {
                                         .get(&job.scope.repository_id)
                                         .is_some_and(|p| p.blocked.is_none())
                             })
-                            .map(|job| job.due_at(interval)),
+                            .map(|job| {
+                                let budget_gate = if job.kind == ResourceKind::Branches
+                                    && job.page == 1
+                                    && !self.graphql_rest_only.contains(&job.scope.repository_id)
+                                {
+                                    self.rest_permitted_at.min(self.graphql_permitted_at)
+                                } else {
+                                    self.rest_permitted_at
+                                };
+                                job.due_at(interval).max(budget_gate)
+                            }),
                     )
                     .min()?,
             ),
@@ -609,7 +664,7 @@ impl LiveState {
 
     pub fn status(&self) -> String {
         match self.discovery {
-            Discovery::Account => "Checking gh account; waiting if rate-limited".to_owned(),
+            Discovery::Account => "Checking GitHub account; waiting if rate-limited".to_owned(),
             Discovery::Repositories(page) => format!("Discovering repositories · page {page}"),
             Discovery::Stopped => "Discovery stopped; review the error and refresh".to_owned(),
             Discovery::Complete => format!(
@@ -625,8 +680,37 @@ impl LiveState {
         interval: PollInterval,
         now: Clock,
     ) -> Option<Request> {
+        self.select_request(filters, interval, now, false)
+    }
+
+    /// Production selection may use GraphQL branches while REST's primary budget waits.
+    /// The caller must convert eligible branch requests with batch_branches before transport.
+    pub fn next_collection_request(
+        &mut self,
+        filters: &Filters,
+        interval: PollInterval,
+        now: Clock,
+    ) -> Option<Request> {
+        self.select_request(filters, interval, now, true)
+    }
+
+    fn select_request(
+        &mut self,
+        filters: &Filters,
+        interval: PollInterval,
+        now: Clock,
+        allow_graphql: bool,
+    ) -> Option<Request> {
         self.reconcile_collection(filters);
-        if self.pending.is_some() || self.durable.is_some() || now.monotonic < self.permitted_at {
+        let rest_ready = now.monotonic >= self.rest_permitted_at;
+        if !rest_ready && !allow_graphql {
+            return None;
+        }
+        if self.pending.is_some()
+            || !self.graphql_pending.is_empty()
+            || self.durable.is_some()
+            || now.monotonic < self.permitted_at
+        {
             return None;
         }
         // A short failed cycle may retain its committed comparison, but actual
@@ -650,6 +734,9 @@ impl LiveState {
                 }
             }
         }
+        if !rest_ready && !matches!(self.discovery, Discovery::Complete) {
+            return None;
+        }
         let (kind, endpoint, etag) = match self.discovery {
             Discovery::Account => (RequestKind::Account, "/user".to_owned(), None),
             Discovery::Repositories(page) => (
@@ -666,6 +753,12 @@ impl LiveState {
                     .iter()
                     .filter(|job| {
                         job.watched
+                            && (rest_ready
+                                || (allow_graphql
+                                    && job.kind == ResourceKind::Branches
+                                    && job.page == 1
+                                    && now.monotonic >= self.graphql_permitted_at
+                                    && !self.graphql_rest_only.contains(&job.scope.repository_id)))
                             && !job.blocked
                             && self
                                 .polls
@@ -683,7 +776,8 @@ impl LiveState {
                     .polls
                     .iter()
                     .filter(|(id, poll)| {
-                        poll.blocked.is_none()
+                        rest_ready
+                            && poll.blocked.is_none()
                             && !self.events_disabled.contains(id)
                             && filters.repository_watched(**id, &poll.name.0)
                             && poll.due_at(event_interval) <= now.monotonic
@@ -743,6 +837,245 @@ impl LiveState {
         self.outstanding.insert(request.sequence);
         self.pending = Some(request.clone());
         Some(request)
+    }
+
+    /// Convert a selected branch request into one physical, bounded GraphQL dispatch.
+    /// Reserved members cannot be selected by normal polling, and are invalidated on unwatch.
+    pub fn batch_branches(
+        &mut self,
+        first: &Request,
+        interval: PollInterval,
+        now: Clock,
+    ) -> Option<super::graphql::Dispatch> {
+        if self.pending.as_ref() != Some(first) || now.monotonic < self.graphql_permitted_at {
+            return None;
+        }
+        let RequestKind::Resource {
+            scope,
+            kind: ResourceKind::Branches,
+            page: 1,
+        } = &first.kind
+        else {
+            return None;
+        };
+        if self.graphql_rest_only.contains(&scope.repository_id) {
+            return None;
+        }
+        let mut candidates: Vec<_> = self
+            .resource_jobs
+            .iter()
+            .filter(|job| {
+                job.kind == ResourceKind::Branches
+                    && job.page == 1
+                    && job.watched
+                    && !job.blocked
+                    && job.scope != *scope
+                    && !self.graphql_rest_only.contains(&job.scope.repository_id)
+                    && self
+                        .polls
+                        .get(&job.scope.repository_id)
+                        .is_some_and(|p| p.blocked.is_none())
+                    && job.due_at(interval) <= now.monotonic
+            })
+            .collect();
+        candidates.sort_by_key(|job| (job.due, job.scope.repository_id));
+        let mut members = vec![first.clone()];
+        for job in candidates.into_iter().take(super::graphql::MAX_MEMBERS - 1) {
+            self.sequence = self.sequence.wrapping_add(1);
+            members.push(Request {
+                endpoint: job.kind.endpoint(&job.scope, 1).ok()?,
+                etag: None,
+                sequence: self.sequence,
+                session: self.session.clone(),
+                kind: RequestKind::Resource {
+                    scope: job.scope.clone(),
+                    kind: job.kind,
+                    page: 1,
+                },
+            });
+        }
+        self.pending = None;
+        self.outstanding.remove(&first.sequence);
+        self.graphql_pending
+            .extend(members.iter().map(|r| (r.sequence, r.clone())));
+        let dispatch = super::graphql::Dispatch::new(members);
+        self.graphql_outstanding.insert(dispatch.key());
+        Some(dispatch)
+    }
+
+    /// GraphQL and REST primary budgets are distinct. Secondary backoff is shared.
+    /// Account a physical reply once, even after cancellation; never fabricate per-alias HTTP.
+    pub fn account_graphql_response(
+        &mut self,
+        dispatch: &super::graphql::Dispatch,
+        response: Option<&Response>,
+        now: Clock,
+    ) {
+        if !self.graphql_outstanding.remove(&dispatch.key()) {
+            return;
+        }
+        self.permitted_at = self
+            .permitted_at
+            .max(after(now.monotonic, Duration::from_secs(1)));
+        let root = response.and_then(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok());
+        let application_limited = root
+            .as_ref()
+            .and_then(|v| v.get("errors"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|errors| errors.iter().any(super::graphql::is_rate_limit_error));
+        let rate = root.as_ref().and_then(|v| v.pointer("/data/rateLimit"));
+        let remaining = response
+            .and_then(|r| r.header("x-ratelimit-remaining"))
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                rate.and_then(|r| r.get("remaining"))
+                    .and_then(serde_json::Value::as_u64)
+            });
+        let reset = response
+            .and_then(|r| r.header("x-ratelimit-reset"))
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                rate.and_then(|r| r.get("resetAt"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|t| u64::try_from(t.timestamp()).ok())
+            });
+        // Only actual point exhaustion identifies a primary limit. Explicit secondary
+        // signals still apply to both transports, even when the primary budget is empty.
+        let explicit_secondary = root
+            .as_ref()
+            .and_then(|v| v.get("errors"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|errors| {
+                errors.iter().any(|error| {
+                    error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|message| {
+                            let message = message.to_ascii_lowercase();
+                            message.contains("secondary") || message.contains("abuse")
+                        })
+                })
+            });
+        let retry = response.map_or(Duration::ZERO, |r| retry_after(r, now.wall));
+        let retry_signaled = response
+            .and_then(|r| r.header("retry-after"))
+            .is_some_and(|value| {
+                value.parse::<u64>().is_ok() || httpdate::parse_http_date(value).is_ok()
+            });
+        let primary_limited =
+            remaining == Some(0) && reset.is_some() && !explicit_secondary && !retry_signaled;
+        if response.is_none_or(|r| (500..=599).contains(&r.status) || r.status == 429)
+            || (application_limited && !primary_limited)
+        {
+            self.failures = self.failures.saturating_add(1);
+            let seconds = (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900);
+            self.permitted_at = self
+                .permitted_at
+                .max(after(now.monotonic, Duration::from_secs(seconds)));
+            self.waiting.get_or_insert(WaitTiming::Known);
+        }
+        let Some(response) = response else {
+            return;
+        };
+        let cost = rate
+            .and_then(|r| r.get("cost"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        // Remaining is points, not HTTP requests. Pace a query by its measured cost.
+        let queries_remaining = remaining.map(|points| points / cost);
+        let delay = if queries_remaining == Some(0) && reset.is_none() {
+            Duration::from_secs(3600)
+        } else {
+            budget_delay(queries_remaining, reset, now.wall)
+        };
+        self.graphql_permitted_at = self.graphql_permitted_at.max(after(now.monotonic, delay));
+        let secondary = retry.max(
+            if response.status == 429 || (response.status == 403 && remaining != Some(0)) {
+                Duration::from_secs(60)
+            } else {
+                Duration::ZERO
+            },
+        );
+        self.permitted_at = self.permitted_at.max(after(now.monotonic, secondary));
+        if application_limited && retry.is_zero() {
+            self.waiting = Some(if primary_limited && reset.is_some() {
+                WaitTiming::Known
+            } else {
+                WaitTiming::Unknown
+            });
+        }
+    }
+
+    pub fn resource_commit_pending(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    /// Called only after the complete physical response is archived. One member at a time
+    /// retains the existing durable-ack gate without making unrelated streams atomic.
+    pub fn finish_graphql_member(
+        &mut self,
+        request: Request,
+        result: Result<Vec<ResourceRecord>, super::graphql::MemberError>,
+        now: Clock,
+        received_at: Clock,
+    ) -> Completion {
+        if self.durable.is_some() {
+            return Completion::Ignored;
+        }
+        if self.graphql_pending.remove(&request.sequence).as_ref() != Some(&request) {
+            return Completion::Ignored;
+        }
+        let Some((scope, kind)) = request.resource_context() else {
+            return Completion::Ignored;
+        };
+        let Some(index) = self
+            .resource_jobs
+            .iter()
+            .position(|job| job.scope == scope && job.kind == kind && job.watched)
+        else {
+            return Completion::Ignored;
+        };
+        match result {
+            Ok(records) => self.finish_resource_page(
+                &request,
+                index,
+                ResourcePage {
+                    endpoint: request.endpoint.clone(),
+                    etag: None,
+                    records,
+                    has_next: false,
+                },
+                now,
+                received_at,
+            ),
+            Err(
+                error @ (super::graphql::MemberError::Transient
+                | super::graphql::MemberError::Unavailable),
+            ) => {
+                let preserve = matches!(error, super::graphql::MemberError::Transient)
+                    .then(|| after(self.last_dispatch, Duration::from_secs(900)));
+                self.resource_error(
+                    &request,
+                    "GitHub GraphQL request failed; retrying with backoff.",
+                    self.permitted_at,
+                    now,
+                    preserve,
+                );
+                Completion::Ignored
+            }
+            Err(error) => {
+                // No incomplete GraphQL inventory is ever applied. Retry the full stream
+                // via native REST, including normal pagination and permission diagnostics.
+                self.graphql_rest_only.insert(scope.repository_id);
+                if error != super::graphql::MemberError::Incomplete {
+                    self.resource_jobs[index].rebase();
+                }
+                self.resource_jobs[index].due = now.monotonic;
+                Completion::Ignored
+            }
+        }
     }
 
     /// Legacy boolean adapter. Production callers must use finish_batch and acknowledge storage.
@@ -807,7 +1140,7 @@ impl LiveState {
             Err(error) => {
                 self.fail(
                     &request,
-                    &format!("{error}. Check gh installation/login and connectivity."),
+                    &format!("{error}. Check token configuration and connectivity."),
                     Duration::ZERO,
                     now,
                 );
@@ -850,7 +1183,7 @@ impl LiveState {
                 && matches!(request.kind, RequestKind::Events { page: 1, .. }));
         if !valid_status {
             let hint = match response.status {
-                401 => "Run gh auth login for github.com, then refresh.",
+                401 => "Replace the GitHub token and restart; check token expiration.",
                 403 => "Check token permissions/SSO or wait for the rate limit.",
                 404 => "Repository may be unavailable; refresh repository discovery.",
                 429 => "GitHub rate limit; requests are paused.",
@@ -934,16 +1267,20 @@ impl LiveState {
     fn account_response(&mut self, response: &Response, now: Clock) {
         self.update_budget(response, now);
         let retry = retry_after(response, now.wall);
-        let conservative =
-            if response.status == 429 || (response.status == 403 && !permission_denied(response)) {
-                Duration::from_secs(60)
-            } else {
-                Duration::ZERO
-            };
-        let delay = budget_delay(self.rate_remaining, self.rate_reset, now.wall)
-            .max(retry)
-            .max(conservative);
-        self.permitted_at = self.permitted_at.max(after(now.monotonic, delay));
+        let conservative = if response.status == 429
+            || (response.status == 403
+                && self.rate_remaining != Some(0)
+                && !permission_denied(response))
+        {
+            Duration::from_secs(60)
+        } else {
+            Duration::ZERO
+        };
+        let primary = budget_delay(self.rate_remaining, self.rate_reset, now.wall);
+        self.rest_permitted_at = self.rest_permitted_at.max(after(now.monotonic, primary));
+        let secondary = retry.max(conservative);
+        let delay = primary.max(secondary);
+        self.permitted_at = self.permitted_at.max(after(now.monotonic, secondary));
         self.waiting = if retry.is_zero()
             && ((self.rate_remaining == Some(0) && self.rate_reset.is_none())
                 || (matches!(response.status, 403 | 429)
@@ -1166,7 +1503,7 @@ impl LiveState {
         now: Clock,
         received_at: Clock,
     ) -> Completion {
-        let RequestKind::Resource { scope, kind, page } = &request.kind else {
+        let RequestKind::Resource { scope, kind, .. } = &request.kind else {
             return Completion::Ignored;
         };
         let Some(index) = self
@@ -1239,6 +1576,20 @@ impl LiveState {
                 self.fail(request, message, Duration::ZERO, now);
                 return Completion::Ignored;
             }
+        };
+        self.finish_resource_page(request, index, parsed, now, received_at)
+    }
+
+    fn finish_resource_page(
+        &mut self,
+        request: &Request,
+        index: usize,
+        parsed: ResourcePage,
+        now: Clock,
+        received_at: Clock,
+    ) -> Completion {
+        let RequestKind::Resource { scope, kind, page } = &request.kind else {
+            return Completion::Ignored;
         };
         if *kind == ResourceKind::Branches && *page == 3 && parsed.has_next {
             // This is a stream-local coverage limit, not a transport/rate failure.

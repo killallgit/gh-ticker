@@ -2,6 +2,12 @@
 /.task/
 /tmp/
 .DS_Store
+
+# Local credentials; only placeholder examples may be committed.
+.env
+.env.*
+!.env.example
+
 __pycache__/
 *.sqlite3*
 

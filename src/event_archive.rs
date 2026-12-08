@@ -122,6 +122,10 @@ impl EventArchive {
                      scope_json TEXT NOT NULL, body BLOB NOT NULL, receipt_json TEXT NOT NULL,
                      PRIMARY KEY(host, account_id, repository_id, kind, request_key)
                  );
+                 CREATE TABLE IF NOT EXISTS github_graphql_receipts (
+                     request_key TEXT PRIMARY KEY, status INTEGER NOT NULL,
+                     body BLOB NOT NULL, receipt_json TEXT NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS resource_state (
                      host TEXT NOT NULL, account_id TEXT NOT NULL, repository_id TEXT NOT NULL,
                      kind TEXT NOT NULL, resource_key TEXT NOT NULL, version TEXT NOT NULL,
@@ -221,6 +225,56 @@ impl EventArchive {
         events: &[Value],
     ) -> io::Result<()> {
         self.append(source, "supplementary-live", events)
+    }
+
+    /// Additive physical GraphQL receipts, separate from identity-bound REST receipts.
+    /// Older readers ignore this table; no existing history/state is rewritten.
+    pub fn append_graphql_receipt(
+        &mut self,
+        receipt: &crate::sources::github::graphql::Receipt,
+    ) -> io::Result<()> {
+        nonempty(&receipt.request_key)?;
+        normalized_time(&receipt.observed_at)?;
+        if !(100..=599).contains(&receipt.status)
+            || receipt.scopes.is_empty()
+            || receipt.scopes.len() > crate::sources::github::graphql::MAX_MEMBERS
+        {
+            return Err(invalid("invalid GraphQL receipt"));
+        }
+        for scope in &receipt.scopes {
+            scope.validate().map_err(invalid)?;
+        }
+        // The body is stored once as a BLOB, not duplicated as a JSON integer array.
+        let payload = json_text(&serde_json::json!({
+            "request_key":receipt.request_key, "observed_at":receipt.observed_at,
+            "query":receipt.query, "scopes":receipt.scopes, "status":receipt.status,
+            "body_sha256":format!("{:x}", Sha256::digest(&receipt.body)),
+        }))?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let prior: Option<String> = transaction
+            .query_row(
+                "SELECT receipt_json FROM github_graphql_receipts WHERE request_key=?1",
+                [&receipt.request_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        if let Some(prior) = prior {
+            if prior != payload {
+                return Err(invalid("GraphQL request key reused with different payload"));
+            }
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO github_graphql_receipts VALUES (?1,?2,?3,?4)",
+                    params![receipt.request_key, receipt.status, receipt.body, payload],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction.commit().map_err(io::Error::other)
     }
 
     /// Preserve response bytes independently of parsing or snapshot transactions.

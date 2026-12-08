@@ -23,12 +23,44 @@ const CLOSED_EYE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 const CHECK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>"#;
 const DASH: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>"#;
 
+const UNCHECKED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round"><path d="M5 5h14v14H5Z"/></svg>"#;
+
+fn check_svg(selected: bool, mixed: bool) -> &'static str {
+    if mixed {
+        DASH
+    } else if selected {
+        CHECK
+    } else {
+        UNCHECKED
+    }
+}
+
 /// Unboxed check mark and label; state is shown in the tooltip.
 pub fn check<'a, M: Clone + 'a>(
     label: String,
     selected: bool,
     mixed: bool,
     on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    check_control(label, selected, mixed, on_toggle, false)
+}
+
+/// Named, icon-only display toggle; leaves the row label free for expansion.
+pub fn check_icon<'a, M: Clone + 'a>(
+    label: String,
+    selected: bool,
+    mixed: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+) -> Element<'a, M> {
+    check_control(label, selected, mixed, on_toggle, true)
+}
+
+fn check_control<'a, M: Clone + 'a>(
+    label: String,
+    selected: bool,
+    mixed: bool,
+    on_toggle: impl Fn(bool) -> M + 'a,
+    icon_only: bool,
 ) -> Element<'a, M> {
     let state = if mixed {
         "Mixed"
@@ -44,7 +76,7 @@ pub fn check<'a, M: Clone + 'a>(
     };
     let name = format!("{label}: {state}. {action}");
     let icon = svg(svg::Handle::from_memory(
-        if mixed { DASH } else { CHECK }.as_bytes(),
+        check_svg(selected, mixed).as_bytes(),
     ))
     .width(18)
     .height(18)
@@ -58,14 +90,19 @@ pub fn check<'a, M: Clone + 'a>(
                 .scale_alpha(check_opacity(selected, mixed)),
         ),
     });
-    let content = row![icon, text(label).size(12).width(Length::Fill)]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+    let content: Element<'a, M> = if icon_only {
+        icon.into()
+    } else {
+        row![icon, text(label).size(12).width(Length::Fill)]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into()
+    };
     toggle(
-        content.into(),
+        content,
         on_toggle(mixed || !selected),
         name,
-        true,
+        !icon_only,
         selected || mixed,
     )
 }
@@ -535,6 +572,16 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Control<'_, M> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_check_uses_an_empty_outline_not_a_dim_checkmark() {
+        assert_eq!(check_svg(false, false), UNCHECKED);
+        assert!(check_svg(false, false).contains(r#"<path d="M5 5h14v14H5Z"/>"#));
+        assert!(!check_svg(false, false).contains("m5 12 4 4L19 6"));
+        assert_eq!(check_svg(true, false), CHECK);
+        for selected in [false, true] {
+            assert_eq!(check_svg(selected, true), DASH);
+        }
+    }
     use super::*;
     use crate::app::Message;
 

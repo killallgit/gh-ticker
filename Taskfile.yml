@@ -13,21 +13,31 @@ tasks:
       - cargo fetch --locked
 
   dev:
-    desc: Launch the app UI using saved settings (live GitHub by default)
+    desc: Launch the app UI using saved settings (live GitHub by default; optional .env token)
+    dotenv: ['.env']
+    set: [pipefail]
     cmds:
-      - cargo run --locked -- {{.CLI_ARGS}}
+      - mkdir -p ./tmp
+      - touch ./tmp/dev.log && chmod 600 ./tmp/dev.log
+      - cargo run --locked -- {{.CLI_ARGS}} 2>&1 | tee ./tmp/dev.log
 
   dev:gallery:
     # Opt-in native capture: GH_TICKER_GALLERY_CAPTURE=/tmp/gallery.ppm task dev:gallery
     # Saves top + gallery.bottom.ppm, then exits; unset means interactive, no writes.
     desc: Launch debug component gallery (memory only; no profile, archive, tray or API)
+    set: [pipefail]
     cmds:
-      - cargo run --locked --offline -- --gallery
+      - mkdir -p ./tmp
+      - touch ./tmp/dev-gallery.log && chmod 600 ./tmp/dev-gallery.log
+      - cargo run --locked --offline -- --gallery 2>&1 | tee ./tmp/dev-gallery.log
 
   dev:mock:
     desc: Launch offline mocks with a separate saved settings profile
+    set: [pipefail]
     cmds:
-      - cargo run --locked -- --mock {{.CLI_ARGS}}
+      - mkdir -p ./tmp
+      - touch ./tmp/dev-mock.log && chmod 600 ./tmp/dev-mock.log
+      - cargo run --locked -- --mock {{.CLI_ARGS}} 2>&1 | tee ./tmp/dev-mock.log
 
   build:
     desc: Build without launching the app
@@ -60,12 +70,12 @@ tasks:
       - cargo clippy --locked --offline --all-targets -- -D warnings
 
   test:
-    desc: Run offline tests (fake gh only; no UI or real API requests)
+    desc: Run offline tests (loopback HTTP fixtures; no UI or real API requests)
     cmds:
       - cargo test --locked --offline {{.CLI_ARGS}}
 
   test:live:
-    desc: Check real GitHub account/repos/public events via gh (network; no UI)
+    desc: Check real GitHub account/repos/public events via direct HTTPS (network; no UI)
     cmds:
       - cargo run --locked --offline --example github_check -- --live
 

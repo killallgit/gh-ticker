@@ -880,7 +880,7 @@ impl App {
                 column![
                     row![
                         compact_tooltip(
-                            display_check(
+                            display_check_icon(
                                 owner.owner.clone(),
                                 toggle.shown,
                                 display_mixed,
@@ -894,10 +894,11 @@ impl App {
                             )),
                             tooltip::Position::Top,
                         ),
-                        action(
-                            button(text(if expanded { "-" } else { "+" }).size(14))
-                                .style(button::text)
-                                .padding([1, 6]),
+                        expansion_control(
+                            &owner.owner,
+                            expanded,
+                            watched > 0,
+                            participating,
                             Message::ExpandOwner(owner.key.clone()),
                         ),
                         text(count.to_string())
@@ -968,7 +969,7 @@ impl App {
         let mut rows = column![
             container(
                 row![
-                    display_check(
+                    display_check_icon(
                         repo.name().to_owned(),
                         self.preferences
                             .github
@@ -978,10 +979,11 @@ impl App {
                         participating,
                         move |shown| Message::Repository(id, shown),
                     ),
-                    action(
-                        button(text(if expanded { "-" } else { "+" }).size(14))
-                            .style(button::text)
-                            .padding([1, 6]),
+                    expansion_control(
+                        repo.name(),
+                        expanded,
+                        watched,
+                        participating,
                         Message::ExpandRepository(id),
                     ),
                     text(count.to_string())
@@ -1211,8 +1213,8 @@ impl App {
                 self.preferences.activity_enabled,
                 Message::ActivityEnabled,
             )),
-            self.setting("Live GitHub through gh", settings_toggle(
-                "Live GitHub through gh",
+            self.setting("Live GitHub over HTTPS", settings_toggle(
+                "Live GitHub over HTTPS",
                 self.preferences.live_github,
                 Message::LiveGithub,
             )),
@@ -1226,7 +1228,7 @@ impl App {
             .size(11)
             .color(MUTED),
             row![
-                text("Uses your existing gh login for github.com. No separate token storage.")
+                text("Uses a GitHub token from the OS credential store or GH_TICKER_TOKEN. Restart after replacing it.")
                     .size(11)
                     .color(MUTED)
                     .width(Length::Fill),
@@ -1414,6 +1416,54 @@ fn display_check<'a>(
         tooltip::Position::Bottom,
     )
     .into();
+    display_style(control, watched)
+}
+
+fn display_check_icon<'a>(
+    label: String,
+    selected: bool,
+    mixed: bool,
+    watched: bool,
+    participating: bool,
+    on_toggle: impl Fn(bool) -> Message + 'a,
+) -> Element<'a, Message> {
+    if !participating {
+        return container(text("–").size(12).color(INK.scale_alpha(0.6)))
+            .width(30)
+            .padding([4, 6])
+            .into();
+    }
+    display_style(
+        subscription_control::check_icon(label, selected, mixed, on_toggle),
+        watched,
+    )
+}
+
+fn expansion_control<'a>(
+    label: &str,
+    expanded: bool,
+    watched: bool,
+    participating: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let label = text(format!("{} {label}", if expanded { "−" } else { "+" })).size(12);
+    let label = if !participating {
+        label.color(INK.scale_alpha(0.6))
+    } else if !watched {
+        label.color(INK.scale_alpha(0.65))
+    } else {
+        label.color(INK)
+    };
+    action(
+        button(label.width(Length::Fill))
+            .width(Length::Fill)
+            .style(button::text)
+            .padding([4, 6]),
+        message,
+    )
+}
+
+fn display_style(control: Element<'_, Message>, watched: bool) -> Element<'_, Message> {
     if !watched {
         let muted =
             iced::Theme::custom_with_fn("Unwatched display", theme().palette(), |palette| {
@@ -1918,6 +1968,157 @@ mod tests {
             app.filter_watch_positions.is_empty(),
             "reopening Filters regroups live state"
         );
+    }
+
+    #[test]
+    fn root_filter_pointer_targets_separate_display_expansion_and_watch_after_reordering() {
+        use iced::advanced::{
+            Layout, Shell, layout,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        };
+        #[derive(Default)]
+        struct Bounds(Vec<iced::Rectangle>);
+        impl Operation for Bounds {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, rect: iced::Rectangle, _: &mut dyn Focusable) {
+                self.0.push(rect);
+            }
+        }
+        fn click(app: &App, tree: &mut Tree, row: usize, control: usize, padding: bool) -> Message {
+            let size = iced::Size::new(700.0, 900.0);
+            let renderer = iced::Renderer::new(iced::Font::default(), iced::Pixels(16.0));
+            let mut view = app.view(app.window.unwrap());
+            tree.diff(&view);
+            let node =
+                view.as_widget_mut()
+                    .layout(tree, &renderer, &layout::Limits::new(size, size));
+            let mut bounds = Bounds::default();
+            view.as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut bounds);
+            // Each tree row has three focusable controls on one baseline, with
+            // a Fill sibling and the eye beyond the non-focusable count column.
+            let rows: Vec<_> = bounds
+                .0
+                .windows(3)
+                .filter(|b| {
+                    (b[0].center_y() - b[1].center_y()).abs() < 0.01
+                        && (b[1].center_y() - b[2].center_y()).abs() < 0.01
+                        && (b[0].width > 150.0 || b[1].width > 150.0)
+                        && b[2].width < 50.0
+                        && b[2].x - (b[1].x + b[1].width) > COUNT_WIDTH
+                })
+                .collect();
+            let controls = rows.get(row).expect("visible owner/repository row");
+            assert!(
+                controls[0].width < 50.0,
+                "display must be a standalone icon"
+            );
+            assert!(
+                controls[1].width > 150.0,
+                "expansion name must fill row padding"
+            );
+            let rect = controls[control];
+            let point = if padding {
+                Point::new(rect.x + rect.width - 2.0, rect.y + 2.0)
+            } else {
+                rect.center()
+            };
+            let mut messages = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                view.as_widget_mut().update(
+                    tree,
+                    &iced::Event::Mouse(event),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &iced::Rectangle::with_size(size),
+                );
+            }
+            assert_eq!(
+                messages.len(),
+                1,
+                "one target per click: row={row} control={control} point={point:?}: {messages:?}"
+            );
+            messages.pop().unwrap()
+        }
+        let mut app = App::new(gh_ticker::preferences::Preferences::default(), None, None);
+        app.window = Some(iced::window::Id::unique());
+        app.page = Page::Subscriptions;
+        app.subscription_tab = SubscriptionTab::Repositories;
+        app.preferences.expanded_owners.clear();
+        app.preferences.expanded_repositories.clear();
+        app.data.events.clear();
+        app.data.repositories = ["Alpha/a", "Alpha/b", "Beta/c"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, name)| Repository {
+                id: id as u64 + 1,
+                full_name: name.into(),
+            })
+            .collect();
+        for id in 1..=3 {
+            app.preferences.github.set_repository_watched(id, true);
+        }
+        let mut tree = Tree::new(app.view(app.window.unwrap()));
+        for padding in [false, true] {
+            let message = click(&app, &mut tree, 0, 1, padding);
+            assert!(
+                matches!(&message, Message::ExpandOwner(key) if key == "alpha"),
+                "{message:?}"
+            );
+            let _ = app.update(message);
+            assert_eq!(app.preferences.expanded_owners.contains("alpha"), !padding);
+        }
+        let message = click(&app, &mut tree, 0, 0, false);
+        assert!(matches!(&message, Message::Owner(key, false) if key == "alpha"));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_owners.is_empty());
+        // Hiding Alpha moves it after shown Beta even before watch changes.
+        let message = click(&app, &mut tree, 1, 2, false);
+        assert!(matches!(&message, Message::OwnerWatch(key, false) if key == "alpha"));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_owners.is_empty());
+        // Alpha now follows watched Beta. Reuse the original root Tree.
+        let message = click(&app, &mut tree, 1, 1, true);
+        assert!(matches!(&message, Message::ExpandOwner(key) if key == "alpha"));
+        let _ = app.update(message);
+        let message = click(&app, &mut tree, 2, 1, true);
+        assert!(matches!(message, Message::ExpandRepository(1)));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_repositories.contains(&1));
+        let message = click(&app, &mut tree, 2, 0, false);
+        assert!(matches!(message, Message::Repository(1, true)));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_repositories.contains(&1));
+        // Existing show behavior also watches a, moving Alpha back ahead of
+        // Beta. The independent eye must not change its display selection.
+        let message = click(&app, &mut tree, 1, 2, false);
+        assert!(matches!(message, Message::RepositoryWatch(1, false)));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_repositories.contains(&1));
+        assert!(app.preferences.github.repository_allowed(1, "Alpha/a"));
+        let message = click(&app, &mut tree, 1, 1, false);
+        assert!(matches!(message, Message::ExpandRepository(1)));
+        let _ = app.update(message);
+        assert!(!app.preferences.expanded_repositories.contains(&1));
+        let message = click(&app, &mut tree, 2, 0, false);
+        assert!(matches!(message, Message::Repository(2, true)));
+        let _ = app.update(message);
+        let message = click(&app, &mut tree, 1, 0, false);
+        assert!(matches!(message, Message::Repository(1, false)));
+        let _ = app.update(message);
+        // Shown b now precedes hidden a. Its original Tree still targets a.
+        let message = click(&app, &mut tree, 2, 1, true);
+        assert!(matches!(message, Message::ExpandRepository(1)));
+        let _ = app.update(message);
+        assert!(app.preferences.expanded_repositories.contains(&1));
     }
 
     #[test]

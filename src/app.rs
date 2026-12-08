@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,8 +12,10 @@ use gh_ticker::{
     sources::github::{
         Entry, EventOrigin, Feed, MockDataset,
         activity::{ActivityRecord, MixedHistoryCursor},
-        client::{Error, GhClient, Response},
+        client::{Error, GithubClient, Response},
+        credentials,
         drilldown::{Drilldown, GroupKey, Grouping},
+        graphql,
         live::{Clock, Completion, LiveState, PollInterval, Request},
         resources::{ResourceReceipt, ResourceSnapshot},
     },
@@ -84,6 +86,13 @@ struct PendingResource {
     canceled: bool,
 }
 
+struct PendingGraphqlMember {
+    received_at: Clock,
+    epoch: u64,
+    request: Request,
+    result: Result<Vec<gh_ticker::sources::github::ResourceRecord>, graphql::MemberError>,
+}
+
 struct PendingReply {
     received_at: Clock,
     epoch: u64,
@@ -129,6 +138,7 @@ pub struct App {
     save_warning: Option<String>,
     save_due: Option<Instant>,
     github: LiveState,
+    github_client: Arc<OnceLock<GithubClient>>,
     catalog_ready: bool,
     discovery_notices: discovery_notice::DiscoveryNotices,
     github_epoch: u64,
@@ -141,6 +151,8 @@ pub struct App {
     unarchived: VecDeque<(String, Vec<serde_json::Value>)>,
     archive_retry_due: Option<Instant>,
     resource_receipts: VecDeque<ResourceReceipt>,
+    graphql_receipts: VecDeque<graphql::Receipt>,
+    pending_graphql: VecDeque<PendingGraphqlMember>,
     pending_replies: VecDeque<PendingReply>,
     pending_resources: VecDeque<PendingResource>,
     supplementary_events: bool,
@@ -216,6 +228,11 @@ pub enum Message {
     LiveGithub(bool),
     PollInterval(PollInterval),
     RefreshGithub,
+    GraphqlReply {
+        epoch: u64,
+        dispatch: graphql::Dispatch,
+        result: Result<Response, Error>,
+    },
     GithubReply {
         epoch: u64,
         request: Request,
@@ -332,6 +349,7 @@ impl App {
             catalog_ready: false,
             discovery_notices: Default::default(),
             github_epoch: 0,
+            github_client: Arc::new(OnceLock::new()),
             github_task: None,
             event_archive: None,
             archive_warning: None,
@@ -341,6 +359,8 @@ impl App {
             unarchived: VecDeque::new(),
             archive_retry_due: None,
             resource_receipts: VecDeque::new(),
+            graphql_receipts: VecDeque::new(),
+            pending_graphql: VecDeque::new(),
             pending_replies: VecDeque::new(),
             pending_resources: VecDeque::new(),
             supplementary_events: true,
@@ -362,7 +382,22 @@ impl App {
         warning: Option<String>,
         event_archive: Option<Arc<Mutex<EventArchive>>>,
     ) -> (Self, Task<Message>) {
+        Self::boot_with_github_client(preferences, store, warning, event_archive, None)
+    }
+
+    /// Inject before the first task is created, so fixtures cannot fall through
+    /// to environment credentials or the OS store, including after cancellation.
+    pub fn boot_with_github_client(
+        preferences: Preferences,
+        store: Option<Store>,
+        warning: Option<String>,
+        event_archive: Option<Arc<Mutex<EventArchive>>>,
+        client: Option<GithubClient>,
+    ) -> (Self, Task<Message>) {
         let mut app = Self::new(preferences, store, warning);
+        if let Some(client) = client {
+            app.github_client.set(client).expect("fresh client cache");
+        }
         app.event_archive = event_archive;
         app.archive_required = true;
         app.restore_events();
@@ -593,6 +628,20 @@ impl App {
         let Some(archive) = &self.event_archive else {
             return;
         };
+        while let Some(receipt) = self.graphql_receipts.front() {
+            let result = archive
+                .lock()
+                .map_err(|_| std::io::Error::other("event archive lock poisoned"))
+                .and_then(|mut archive| archive.append_graphql_receipt(receipt));
+            if let Err(error) = result {
+                self.archive_warning = Some(format!(
+                    "Could not save GraphQL receipt; collection paused, retrying: {error}"
+                ));
+                self.archive_retry_due = Some(Instant::now() + Duration::from_secs(5));
+                return;
+            }
+            self.graphql_receipts.pop_front();
+        }
         while let Some(receipt) = self.resource_receipts.front() {
             let result = archive
                 .lock()
@@ -626,18 +675,48 @@ impl App {
     }
 
     fn flush_pending_replies(&mut self) -> Task<Message> {
-        if !self.resource_receipts.is_empty() || !self.unarchived.is_empty() {
+        if !self.resource_receipts.is_empty()
+            || !self.graphql_receipts.is_empty()
+            || !self.unarchived.is_empty()
+        {
             return Task::none();
         }
         let mut tasks = Vec::new();
         while let Some(reply) = self.pending_replies.pop_front() {
             tasks.push(self.finish_github_reply(reply));
         }
+        while !self.github.resource_commit_pending() && self.pending_resources.is_empty() {
+            let Some(reply) = self.pending_graphql.pop_front() else {
+                break;
+            };
+            if reply.epoch != self.github_epoch
+                || !self.preferences.live_github
+                || !self.preferences.activity_enabled
+            {
+                continue;
+            }
+            let completion = self.github.finish_graphql_member(
+                reply.request,
+                reply.result,
+                Clock::now(),
+                reply.received_at,
+            );
+            if let Completion::ResourceSnapshot(snapshot) = completion {
+                self.pending_resources.push_back(PendingResource {
+                    snapshot,
+                    epoch: reply.epoch,
+                    canceled: false,
+                });
+                tasks.push(self.flush_resource_snapshots());
+                self.refresh_first_page();
+            }
+        }
         Task::batch(tasks)
     }
 
     fn flush_resource_snapshots(&mut self) -> Task<Message> {
         if !self.resource_receipts.is_empty()
+            || !self.graphql_receipts.is_empty()
             || !self.unarchived.is_empty()
             || self
                 .archive_retry_due
@@ -826,34 +905,69 @@ impl App {
             || (self.archive_required && self.event_archive.is_none())
             || !self.unarchived.is_empty()
             || !self.resource_receipts.is_empty()
+            || !self.graphql_receipts.is_empty()
+            || !self.pending_graphql.is_empty()
             || !self.pending_replies.is_empty()
             || !self.pending_resources.is_empty()
         {
             return Task::none();
         }
-        let Some(request) = self.github.next_request(
+        let Some(request) = self.github.next_collection_request(
             &self.preferences.github,
             self.preferences.poll_interval,
             now,
         ) else {
             return Task::none();
         };
+        let dispatch = self
+            .github
+            .batch_branches(&request, self.preferences.poll_interval, now);
         self.request_counts.record(&request, now.monotonic);
-        self.log_debug(format!(
-            "GET {} · {}",
-            request.endpoint,
-            if request.etag.is_some() {
-                "conditional (ETag)"
-            } else {
-                "uncached"
-            }
-        ));
+        if let Some(batch) = &dispatch {
+            self.log_debug(format!(
+                "POST /graphql · {} branch inventories (one HTTP dispatch)",
+                batch.members.len()
+            ));
+        } else {
+            self.log_debug(format!(
+                "GET {} · {}",
+                request.endpoint,
+                if request.etag.is_some() {
+                    "conditional (ETag)"
+                } else {
+                    "uncached"
+                }
+            ));
+        }
         let epoch = self.github_epoch;
+        let client = self.github_client.clone();
         let (task, handle) = Task::perform(
             async move {
-                let result = GhClient::default()
-                    .get(&request.endpoint, request.etag.as_deref())
-                    .await;
+                let loaded = tokio::task::spawn_blocking(move || {
+                    if let Some(loaded) = client.get() {
+                        return Ok(loaded.clone());
+                    }
+                    let loaded = credentials::load_client()?;
+                    let _ = client.set(loaded.clone());
+                    Ok(loaded)
+                })
+                .await
+                .unwrap_or(Err(Error::CredentialStore));
+                if let Some(dispatch) = dispatch {
+                    let result = match loaded {
+                        Ok(client) => client.graphql(&dispatch.query).await,
+                        Err(error) => Err(error),
+                    };
+                    return Message::GraphqlReply {
+                        epoch,
+                        dispatch,
+                        result,
+                    };
+                }
+                let result = match loaded {
+                    Ok(client) => client.get(&request.endpoint, request.etag.as_deref()).await,
+                    Err(error) => Err(error),
+                };
                 Message::GithubReply {
                     epoch,
                     request,
@@ -1016,6 +1130,68 @@ impl App {
             self.arrivals.insert(id, start);
             start += arrival::CADENCE;
         }
+    }
+
+    fn receive_graphql_reply(
+        &mut self,
+        epoch: u64,
+        dispatch: graphql::Dispatch,
+        result: Result<Response, Error>,
+        received_at: Clock,
+    ) -> Task<Message> {
+        self.github
+            .account_graphql_response(&dispatch, result.as_ref().ok(), received_at);
+        if epoch == self.github_epoch {
+            self.github_task = None;
+        }
+        match &result {
+            Ok(response) => {
+                let cost = serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/data/rateLimit/cost")
+                            .and_then(serde_json::Value::as_u64)
+                    });
+                self.log_debug(format!(
+                    "HTTP {} /graphql · {} logical branch samples · cost {} · remaining {}",
+                    response.status,
+                    dispatch.members.len(),
+                    cost.map_or("unknown".into(), |n| n.to_string()),
+                    response
+                        .header("x-ratelimit-remaining")
+                        .unwrap_or("unknown")
+                ));
+                self.graphql_receipts.push_back(
+                    dispatch.receipt(
+                        response,
+                        chrono::DateTime::<chrono::Utc>::from(received_at.wall)
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    ),
+                );
+            }
+            Err(error) => self.log_debug(format!("Failed /graphql · {error}")),
+        }
+        let results = result
+            .as_ref()
+            .map(|response| graphql::parse(&dispatch, response))
+            .unwrap_or_else(|_| {
+                vec![Err(graphql::MemberError::Unavailable); dispatch.members.len()]
+            });
+        self.pending_graphql
+            .extend(
+                dispatch
+                    .members
+                    .into_iter()
+                    .zip(results)
+                    .map(|(request, result)| PendingGraphqlMember {
+                        received_at,
+                        epoch,
+                        request,
+                        result,
+                    }),
+            );
+        self.flush_archive();
+        self.flush_pending_replies()
     }
 
     fn receive_github_reply(
@@ -1764,6 +1940,13 @@ impl App {
             } => {
                 return self.receive_github_reply(epoch, request, result, Clock::now());
             }
+            Message::GraphqlReply {
+                epoch,
+                dispatch,
+                result,
+            } => {
+                return self.receive_graphql_reply(epoch, dispatch, result, Clock::now());
+            }
             Message::SoundEnabled(enabled) => {
                 self.preferences.sounds.enabled = enabled;
                 if !enabled {
@@ -2097,9 +2280,15 @@ impl App {
                     self.log_debug("Manual discovery refresh (debounced)".into());
                 }
                 self.prune_arrivals(Instant::now());
-                if !self.unarchived.is_empty() || !self.resource_receipts.is_empty() {
+                if !self.unarchived.is_empty()
+                    || !self.resource_receipts.is_empty()
+                    || !self.graphql_receipts.is_empty()
+                {
                     self.flush_archive();
-                    if self.unarchived.is_empty() && self.resource_receipts.is_empty() {
+                    if self.unarchived.is_empty()
+                        && self.resource_receipts.is_empty()
+                        && self.graphql_receipts.is_empty()
+                    {
                         self.refresh_first_page();
                     }
                 }
@@ -2172,6 +2361,13 @@ mod tests {
     }
 
     fn resource_app(name: &str) -> (App, PathBuf) {
+        resource_app_with_repos(
+            name,
+            serde_json::json!([{"id":201,"full_name":"sample-org/widget-api"}]),
+        )
+    }
+
+    fn resource_app_with_repos(name: &str, repositories: serde_json::Value) -> (App, PathBuf) {
         let (path, archive) = test_archive(name);
         let mut preferences = Preferences::default();
         preferences.sounds.enabled = true;
@@ -2181,7 +2377,7 @@ mod tests {
         app.event_archive = Some(archive);
         for (index, body) in [
             serde_json::json!({"id":101,"login":"sample-alex"}),
-            serde_json::json!([{"id":201,"full_name":"sample-org/widget-api"}]),
+            repositories,
         ]
         .into_iter()
         .enumerate()
@@ -2190,6 +2386,21 @@ mod tests {
             let _ = native_reply(&mut app, request, 200, serde_json::to_vec(&body).unwrap());
         }
         (app, path)
+    }
+
+    mod graphql_tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/app/tests/graphql_tests.rs"
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    mod http_fixture_tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/app/tests/http_fixture_tests.rs"
+        ));
     }
 
     fn native_body(kind: gh_ticker::sources::github::resources::ResourceKind) -> Vec<u8> {
@@ -5743,7 +5954,7 @@ mod tests {
         let _ = app.update(Message::GithubReply {
             epoch: 0,
             request,
-            result: Err(Error::MissingGh),
+            result: Err(Error::MissingToken),
         });
         assert!(app.github.problem().is_some());
         assert!(app.data.events.is_empty());
@@ -5765,7 +5976,7 @@ mod tests {
         let _ = app.update(Message::GithubReply {
             epoch: 0,
             request: old,
-            result: Err(Error::MissingGh),
+            result: Err(Error::MissingToken),
         });
         assert!(app.github.problem().is_none());
         let _ = app.update(Message::LiveGithub(false));
@@ -6055,11 +6266,9 @@ mod tests {
         };
         let task = app.poll_github_at(dispatched_at);
         assert!(app.github_task.is_some());
-        assert!(
-            app.github
-                .inflight_endpoint()
-                .unwrap()
-                .starts_with("/repositories/")
+        assert_eq!(
+            app.github.inflight_endpoint(),
+            Some("/graphql (branch inventories)")
         );
         let dispatched = app.request_counts.polling_activity(dispatched_at.monotonic);
         assert_eq!(

@@ -1,9 +1,11 @@
 pub mod activity;
 pub mod client;
+pub mod credentials;
 pub mod drilldown;
 mod events;
 mod feed;
 mod filters;
+pub mod graphql;
 pub mod live;
 mod mocks;
 pub mod owners;

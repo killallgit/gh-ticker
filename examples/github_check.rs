@@ -6,13 +6,13 @@ use std::{
 };
 
 use gh_ticker::sources::github::{
-    Actor, FeedEvent, Repository, client::GhClient, live::request_delay,
+    Actor, FeedEvent, Repository, credentials::load_client, live::request_delay,
 };
 
 fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args().skip(1).collect::<Vec<_>>() != ["--live"] {
         eprintln!(
-            "Use --live to check the existing gh login, one repository-list page, and a public event feed. No UI is launched or account data saved."
+            "Use --live to check the configured GitHub token, one repository-list page, and a public event feed. No UI is launched or account data saved."
         );
         return Ok(());
     }
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn check() -> Result<(), Box<dyn Error>> {
-    let client = GhClient::default();
+    let client = load_client()?;
     for (index, endpoint) in [
         "/user",
         "/user/repos?per_page=1",
@@ -34,7 +34,7 @@ async fn check() -> Result<(), Box<dyn Error>> {
     {
         let response = client.get(endpoint, None).await?;
         if response.status != 200 {
-            return Err(io::Error::other(format!("GitHub HTTP {}; check gh authentication, permissions, or rate limits. No response body logged.", response.status)).into());
+            return Err(io::Error::other(format!("GitHub HTTP {}; check token authentication, permissions, or rate limits. No response body logged.", response.status)).into());
         }
         match index {
             0 => {

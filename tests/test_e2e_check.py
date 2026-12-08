@@ -254,7 +254,7 @@ class ActionsMinimumTests(unittest.TestCase):
 
     def test_inline_checks_append_run_ten_and_keep_fixtures_off(self):
         env = {key: "fixture" for key in
-               ("GH_TICKER_UI_LIVE_FIXTURES", "GH_TICKER_UI_ARCHIVE", "GH_TICKER_UI_SOUND")}
+               ("GH_TICKER_UI_LIVE_FIXTURES", "GH_TICKER_UI_HTTP_ADDR", "GH_TICKER_UI_ARCHIVE", "GH_TICKER_UI_SOUND")}
         original = env.copy()
         with patch.object(e2e, "run_gui") as run, patch.object(e2e, "records", return_value=[]):
             e2e.run_inline_checks(Path("repo"), env, Path("fixture"))
@@ -327,23 +327,12 @@ class NativeFixtureProtocolTests(unittest.TestCase):
             (self.root / filename).write_text(json.dumps(self.events))
 
     def dispatch(self, endpoint, etag=None, mode="normal"):
-        args = ["api", "--include"]
-        if etag:
-            args += ["-H", f"If-None-Match: {etag}"]
-        args += [endpoint]
-        with patch.dict(os.environ, {"GH_TICKER_E2E_ROOT": str(self.root),
-                                     "GH_TICKER_E2E_AUDIO": "0"}, clear=True), \
-                patch.object(e2e.sys, "argv", ["e2e_check.py", "--fixture-gh", *args]), \
-                patch("sys.stdout", new_callable=io.StringIO) as output:
-            if mode == "burst":
-                os.environ["GH_TICKER_UI_BURST"] = "1"
-            code = e2e.helper("gh")
-        header, _, body = output.getvalue().partition("\r\n\r\n")
-        row = e2e.records(self.root / "requests.jsonl")[-1]
-        self.assertIn(f"HTTP/2 {row['status']}", header)
-        self.assertIn(f"ETag: {row['etag']}", header)
-        self.assertEqual(code, int(row["status"] >= 400))
-        return row, json.loads(body) if body.strip() else None
+        args = [f"If-None-Match: {etag}"] if etag else []
+        status, body, response_etag = e2e.fixture_response(self.root, [*args, endpoint], mode)
+        row = {"endpoint": endpoint, "status": status, "etag": response_etag, "mode": mode}
+        with (self.root / "requests.jsonl").open("a") as log:
+            log.write(json.dumps(row) + "\n")
+        return row, body
 
     def test_normal_branch_changes_globally_then_restart_baselines_b(self):
         endpoint = e2e.resource_endpoint(201, "branches")
@@ -424,16 +413,27 @@ class NativeFixtureProtocolTests(unittest.TestCase):
                 row, _ = self.dispatch(endpoint)
                 self.assertEqual(row["status"], 500)
 
-    def test_budget_modes_dispatch_only_account(self):
-        for budget, status in (("known", 200), ("unknown", 429)):
-            with patch.dict(os.environ, {"GH_TICKER_E2E_ROOT": str(self.root),
-                                         "GH_TICKER_UI_BUDGET": budget}, clear=True), \
-                    patch.object(e2e.sys, "argv", ["script", "--fixture-gh", "api", "/user"]), \
-                    patch("sys.stdout", new_callable=io.StringIO) as output:
-                e2e.helper("gh")
-            self.assertIn(f"HTTP/2 {status}", output.getvalue())
-            self.assertIn("X-RateLimit-Remaining: 0", output.getvalue())
-            self.assertEqual("X-RateLimit-Reset:" in output.getvalue(), budget == "known")
+def graphql_row(at, repositories=(201,), version="a", mode="normal"):
+    aliases, data, errors = [], {"rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"}}, []
+    for index, repository in enumerate(repositories):
+        alias = f"r{index}"
+        error = mode == "normal" and repository == 202
+        member = {"alias": alias, "repository": repository, "error": error}
+        if error:
+            data[alias] = None
+            errors.append({"message": "blocked", "path": [alias]})
+        else:
+            indices = range(repository - 201, 6, 2) if mode == "burst" else [0]
+            refs = [{"name": f"fixture-{n}", "commit": {"sha": version * 40}} for n in indices]
+            member["refs"] = refs
+            data[alias] = {"databaseId": repository, "refs": {"nodes": [{"name": ref["name"], "target": {"oid": ref["commit"]["sha"]}} for ref in refs], "pageInfo": {"hasNextPage": False}}}
+        aliases.append(member)
+    body = {"data": data}
+    if errors:
+        body["errors"] = errors
+    return {"endpoint": "/graphql", "method": "POST", "status": 200, "conditional": False,
+            "mode": mode, "aliases": aliases, "body_hex": json.dumps(body).encode().hex(),
+            "monotonic": at, "timestamp": at}
 
 
 def normal_requests(restart=False):
@@ -448,15 +448,18 @@ def normal_requests(restart=False):
     add(catalog, 1)
     for cycle in range(3):
         for index, family in enumerate(e2e.RESOURCE_FAMILIES):
-            branch = family == "branches"
-            status = 200 if cycle == 0 or (branch and cycle == 1 and not restart) else 304
-            etag = '"page-v2"' if branch and (restart or cycle > 0) else '"page-v1"'
-            add(e2e.resource_endpoint(201, family), 2 + index + cycle * 15, status, cycle > 0, etag)
+            if family == "branches":
+                rows.append(graphql_row(2 + cycle * 15, (201, 202) if cycle == 0 else (201,),
+                                        version="b" if restart or cycle else "a"))
+                continue
+            status = 200 if cycle == 0 else 304
+            add(e2e.resource_endpoint(201, family), 2 + index + cycle * 15, status, cycle > 0)
     add(e2e.resource_endpoint(202, "branches"), 9, 451)
     add("/repos/sample-org/widget-api/events?per_page=100&page=1", 10)
     add("/user", 45)
     add(catalog, 46)
-    add(e2e.resource_endpoint(202, "branches"), 47, 451)
+    rows.append(graphql_row(47, (201, 202), version="b"))
+    add(e2e.resource_endpoint(202, "branches"), 48, 451)
     return sorted(rows, key=lambda row: row["monotonic"])
 
 
@@ -478,7 +481,7 @@ class NativeRequestValidatorTests(unittest.TestCase):
         cases.append(originals + [dict(originals[0], monotonic=60)])
         cases.append([dict(row, status=200) if row["status"] == 304 else row for row in originals])
         cases.append([dict(row, conditional=False) if row["status"] == 304 else row for row in originals])
-        cases.append([row for row in originals if not ("/branches?" in row["endpoint"] and row["status"] == 304)])
+        cases.append([row for row in originals if row["endpoint"] != "/graphql"])
         for rows in cases:
             with self.subTest(rows=rows), self.assertRaises(AssertionError):
                 e2e.check_requests(rows)
@@ -491,7 +494,7 @@ class NativeRequestValidatorTests(unittest.TestCase):
 
     def test_rejects_451_retry_before_explicit_refresh(self):
         rows = normal_requests()
-        second = next(row for row in rows if row["status"] == 451 and row["monotonic"] == 47)
+        second = next(row for row in rows if row["status"] == 451 and row["monotonic"] == 48)
         second["monotonic"] = 11
         rows.sort(key=lambda row: row["monotonic"])
         with self.assertRaisesRegex(AssertionError, "suspended"):
@@ -673,6 +676,14 @@ CREATE TABLE resource_receipts (
  status INTEGER NOT NULL, etag TEXT, observed_at TEXT NOT NULL,
  scope_json TEXT NOT NULL, body BLOB NOT NULL, receipt_json TEXT NOT NULL,
  PRIMARY KEY(host, account_id, repository_id, kind, request_key));
+CREATE TABLE github_graphql_receipts (
+ request_key TEXT PRIMARY KEY, status INTEGER NOT NULL,
+ body BLOB NOT NULL, receipt_json TEXT NOT NULL);
+CREATE TABLE resource_state (
+ host TEXT NOT NULL, account_id TEXT NOT NULL, repository_id TEXT NOT NULL,
+ kind TEXT NOT NULL, resource_key TEXT NOT NULL, version TEXT NOT NULL,
+ record_json TEXT NOT NULL,
+ PRIMARY KEY(host, account_id, repository_id, kind, resource_key));
 CREATE TABLE resource_committed_snapshots (
  host TEXT NOT NULL, account_id TEXT NOT NULL, repository_id TEXT NOT NULL,
  kind TEXT NOT NULL, token TEXT NOT NULL, snapshot_json TEXT NOT NULL,
@@ -702,40 +713,134 @@ class FrozenAppStorageSchemaTests(unittest.TestCase):
                                     "v1-sha256:" + "a" * 64, "[]", 1))
         return connection
 
+    def observation(self, connection, repository=201, key="fixture-0"):
+        observation = {"scope": {"repository_id": repository}, "key": key,
+                       "kind": "Branches", "change": "Changed",
+                       "raw": {"name": key, "commit": {"sha": "b" * 40},
+                               "_graphql": {"public": "metadata"}}}
+        rowid = connection.execute(
+            "INSERT INTO resource_observation_history VALUES (NULL, '101', 'now', '{}')").lastrowid
+        observation["id"] = f"resource:{rowid}"
+        connection.execute("UPDATE resource_observation_history SET observation_json=? WHERE id=?",
+                           (json.dumps(observation), rowid))
+        return observation
+
+    def change_commit(self, connection, observations):
+        repository = observations[0]["scope"]["repository_id"]
+        connection.execute("INSERT INTO resource_committed_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           ("github.com", "101", str(repository), json.dumps("Branches"), "changed",
+                            "v1-sha256:" + "b" * 64,
+                            json.dumps([row["id"] for row in observations]), 0))
+
+    def physical_evidence(self, connection, requests):
+        with (self.root / "requests.jsonl").open("a") as log:
+            for row in requests:
+                log.write(json.dumps(row) + "\n")
+                if row["endpoint"] != "/graphql":
+                    continue
+                connection.execute("INSERT INTO github_graphql_receipts VALUES (?, ?, ?, '{}')",
+                                   (str(connection.execute("SELECT COUNT(*) FROM github_graphql_receipts").fetchone()[0]), row["status"], bytes.fromhex(row["body_hex"])))
+                for member in row["aliases"]:
+                    if member["error"]:
+                        continue
+                    for ref in member["refs"]:
+                        record = {"key": ref["name"], "raw": ref}
+                        connection.execute("INSERT OR REPLACE INTO resource_state VALUES ('github.com', '101', ?, ?, ?, ?, ?)",
+                                           (str(member["repository"]), json.dumps("Branches"), ref["name"], ref["commit"]["sha"], json.dumps(record)))
+        connection.commit()
+
     def test_normal_archive_proves_raw_only_events_and_one_observation_across_restart(self):
         connection = self.database("events.sqlite3", (201,))
-        observation = {"scope": {"repository_id": 201}, "kind": "Branches", "change": "Changed"}
-        connection.execute("INSERT INTO resource_observation_history VALUES (NULL, '101', 'now', ?)",
-                           (json.dumps(observation),))
+        observation = self.observation(connection)
+        self.change_commit(connection, [observation])
         for event_id in ("e2e-push", "e2e-pr-synchronize"):
             connection.execute("INSERT INTO event_receipts VALUES (NULL, 1, 'github', 'supplementary-live', ?)",
                                (json.dumps({"id": event_id}),))
         connection.commit()
         sound = self.root / "quiet.wav"
         (self.root / "audio.jsonl").write_text(json.dumps({"timestamp": 18, "args": [str(sound)]}) + "\n")
-        e2e.check_normal_archive(self.root, normal_requests(), False, sound, 0, 7)
+        self.physical_evidence(connection, normal_requests())
+        e2e.check_normal_archive(self.root, normal_requests(), False, sound, 0, 8)
         connection.execute("INSERT INTO event_receipts SELECT NULL, received_at_unix_ms, source, origin, event_json FROM event_receipts")
-        connection.execute("INSERT INTO resource_committed_snapshots SELECT host, account_id, repository_id, kind, 'restart', snapshot_json, observations_json, baseline FROM resource_committed_snapshots")
+        connection.execute("INSERT INTO resource_committed_snapshots SELECT host, account_id, repository_id, kind, 'restart', snapshot_json, observations_json, baseline FROM resource_committed_snapshots WHERE baseline=1")
         connection.commit()
-        e2e.check_normal_archive(self.root, normal_requests(True), True, sound, 7, 14)
+        self.physical_evidence(connection, normal_requests(True))
+        e2e.check_normal_archive(self.root, normal_requests(True), True, sound, 8, 15)
         connection.execute("INSERT INTO resource_observation_history VALUES (NULL, '101', 'later', ?)",
                            (json.dumps(observation),))
         connection.commit()
         with self.assertRaisesRegex(AssertionError, "exactly one"):
-            e2e.check_normal_archive(self.root, normal_requests(True), True, sound, 7, 14)
+            e2e.check_normal_archive(self.root, normal_requests(True), True, sound, 8, 15)
+
+    def test_native_change_payloads_and_commit_ids_match_physical_aliases(self):
+        for burst in (False, True):
+            with self.subTest(burst=burst):
+                repositories = (201, 202) if burst else (201,)
+                mode = "burst" if burst else "normal"
+                connection = self.database(f"proof-{mode}.sqlite3", repositories)
+                requests = ([graphql_row(at, repositories, version=version, mode=mode)
+                             for at, version in ((0, "a"), (15, "b"), (30, "b"))]
+                            if burst else normal_requests())
+                for repository in repositories:
+                    keys = [f"fixture-{i}" for i in range(repository - 201, 6, 2)] if burst else ["fixture-0"]
+                    self.change_commit(connection, [self.observation(connection, repository, key) for key in keys])
+                self.physical_evidence(connection, requests)
+                def check():
+                    end = connection.execute("SELECT MAX(ROWID) FROM resource_committed_snapshots").fetchone()[0]
+                    changes = e2e.check_branch_observations(connection, requests, mode, repositories)
+                    e2e.check_quiet_snapshots(connection, 0, end, repositories, expected_changes=changes)
+                    e2e.check_graphql_archive(connection, requests, mode, repositories)
+
+                check()
+                original = json.loads(connection.execute(
+                    "SELECT observation_json FROM resource_observation_history WHERE id=1").fetchone()[0])
+                for field, value in (("raw", None), ("raw", {}),
+                                     ("raw", {"name": original["key"], "commit": {"sha": "a" * 40}}),
+                                     ("raw", {"name": "wrong-native-name", "commit": {"sha": "b" * 40}}),
+                                     ("raw", {"name": original["key"], "commit": {}}),
+                                     ("id", "resource:999"), ("id", None)):
+                    with self.subTest(field=field, value=value):
+                        connection.execute("SAVEPOINT mutation")
+                        observation = dict(original, **{field: value})
+                        connection.execute("UPDATE resource_observation_history SET observation_json=? WHERE id=1",
+                                           (json.dumps(observation),))
+                        with self.assertRaises(AssertionError):
+                            check()
+                        connection.execute("ROLLBACK TO mutation")
+                        connection.execute("RELEASE mutation")
+                ids = json.loads(connection.execute(
+                    "SELECT observations_json FROM resource_committed_snapshots WHERE token='changed' LIMIT 1").fetchone()[0])
+                mutations = [("DELETE FROM resource_committed_snapshots WHERE token='changed'", ())]
+                for value in ([], ids + ids, ["resource:999"], ids[:-1], "resource:1"):
+                    mutations.append(("UPDATE resource_committed_snapshots SET observations_json=? WHERE token='changed' AND repository_id='201'", (json.dumps(value),)))
+                mutations.extend([
+                    ("UPDATE resource_committed_snapshots SET kind='\"Issues\"' WHERE token='changed'", ()),
+                    ("INSERT INTO resource_committed_snapshots SELECT host, account_id, repository_id, kind, 'duplicate', snapshot_json, observations_json, baseline FROM resource_committed_snapshots WHERE token='changed'", ())])
+                for statement, args in mutations:
+                    with self.subTest(statement=statement, args=args):
+                        connection.execute("SAVEPOINT mutation")
+                        connection.execute(statement, args)
+                        with self.assertRaises(AssertionError):
+                            check()
+                        connection.execute("ROLLBACK TO mutation")
+                        connection.execute("RELEASE mutation")
+                # Manual Refresh can add any number of quiet baselines after
+                # the real change, without losing its independently linked IDs.
+                connection.execute("INSERT INTO resource_committed_snapshots SELECT host, account_id, repository_id, kind, 'refresh', snapshot_json, observations_json, baseline FROM resource_committed_snapshots WHERE baseline=1")
+                check()
 
     def test_baseline_audio_is_rejected_even_if_final_total_is_one(self):
         connection = self.database("events.sqlite3", (201,))
-        connection.execute("INSERT INTO resource_observation_history VALUES (NULL, '101', 'now', ?)",
-                           (json.dumps({"kind": "Branches", "change": "Changed"}),))
+        self.change_commit(connection, [self.observation(connection)])
         for event_id in ("e2e-push", "e2e-pr-synchronize"):
             connection.execute("INSERT INTO event_receipts VALUES (NULL, 1, 'github', 'supplementary-live', ?)",
                                (json.dumps({"id": event_id}),))
         connection.commit()
         sound = self.root / "quiet.wav"
         (self.root / "audio.jsonl").write_text(json.dumps({"timestamp": 5, "args": [str(sound)]}) + "\n")
+        self.physical_evidence(connection, normal_requests())
         with self.assertRaisesRegex(AssertionError, "No baseline/history/Events sound"):
-            e2e.check_normal_archive(self.root, normal_requests(), False, sound, 0, 7)
+            e2e.check_normal_archive(self.root, normal_requests(), False, sound, 0, 8)
 
     def test_burst_checks_native_observations_and_json_encoded_kind_receipts(self):
         connection = self.database("burst.sqlite3", (201, 202))
@@ -744,23 +849,15 @@ class FrozenAppStorageSchemaTests(unittest.TestCase):
         requests.append({"endpoint": "/user/repos?per_page=100&page=1&sort=full_name&affiliation=owner,collaborator,organization_member",
                          "monotonic": 1, "status": 200, "mode": "burst"})
         for index, repository in enumerate((201, 202)):
-            for offset, family in enumerate(e2e.RESOURCE_FAMILIES):
+            for offset, family in enumerate(e2e.RESOURCE_FAMILIES[1:]):
                 requests.append({"endpoint": e2e.resource_endpoint(repository, family),
                                  "monotonic": 2 + index * 7 + offset, "status": 200,
                                  "conditional": False, "mode": "burst"})
-            requests.append({"endpoint": e2e.resource_endpoint(repository, "branches"),
-                             "monotonic": 17 + index * 7, "status": 200,
-                             "conditional": True, "mode": "burst"})
-            for ref in range(3):
-                observation = {"scope": {"repository_id": repository}, "kind": "Branches", "change": "Changed"}
-                connection.execute("INSERT INTO resource_observation_history VALUES (NULL, '101', 'now', ?)",
-                                   (json.dumps(observation),))
-            for sha in ("a", "b"):
-                body = [{"name": f"fixture-{index + ref * 2}", "commit": {"sha": sha * 40}} for ref in range(3)]
-                connection.execute("INSERT INTO resource_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                   ("github.com", "101", str(repository), json.dumps("Branches"), sha,
-                                    e2e.resource_endpoint(repository, "branches"), 200, sha, sha,
-                                    "{}", json.dumps(body).encode(), "{}"))
+            observations = [self.observation(connection, repository, f"fixture-{index + ref * 2}")
+                            for ref in range(3)]
+            self.change_commit(connection, observations)
+        requests.extend(graphql_row(at, (201, 202), version=version, mode="burst")
+                        for at, version in ((15, "a"), (30, "b"), (45, "b")))
         connection.commit()
         requests.sort(key=lambda row: row["monotonic"])
         snapshots = connection.execute("SELECT * FROM resource_committed_snapshots").fetchall()
@@ -770,7 +867,7 @@ class FrozenAppStorageSchemaTests(unittest.TestCase):
         def native_stub(*_):
             connection.executemany("INSERT INTO resource_committed_snapshots VALUES (?, ?, ?, ?, ?, ?, ?, ?)", snapshots)
             connection.commit()
-            (self.root / "requests.jsonl").write_text("".join(json.dumps(row) + "\n" for row in requests))
+            self.physical_evidence(connection, requests)
             return "fixture-log"
 
         with patch.object(e2e, "run_gui", side_effect=native_stub):
