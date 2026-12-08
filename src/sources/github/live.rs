@@ -923,8 +923,50 @@ impl LiveState {
             .and_then(|v| v.get("errors"))
             .and_then(serde_json::Value::as_array)
             .is_some_and(|errors| errors.iter().any(super::graphql::is_rate_limit_error));
+        let rate = root.as_ref().and_then(|v| v.pointer("/data/rateLimit"));
+        let remaining = response
+            .and_then(|r| r.header("x-ratelimit-remaining"))
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                rate.and_then(|r| r.get("remaining"))
+                    .and_then(serde_json::Value::as_u64)
+            });
+        let reset = response
+            .and_then(|r| r.header("x-ratelimit-reset"))
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                rate.and_then(|r| r.get("resetAt"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|t| u64::try_from(t.timestamp()).ok())
+            });
+        // Only actual point exhaustion identifies a primary limit. Explicit secondary
+        // signals still apply to both transports, even when the primary budget is empty.
+        let explicit_secondary = root
+            .as_ref()
+            .and_then(|v| v.get("errors"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|errors| {
+                errors.iter().any(|error| {
+                    error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|message| {
+                            let message = message.to_ascii_lowercase();
+                            message.contains("secondary") || message.contains("abuse")
+                        })
+                })
+            });
+        let retry = response.map_or(Duration::ZERO, |r| retry_after(r, now.wall));
+        let retry_signaled = response
+            .and_then(|r| r.header("retry-after"))
+            .is_some_and(|value| {
+                value.parse::<u64>().is_ok() || httpdate::parse_http_date(value).is_ok()
+            });
+        let primary_limited =
+            remaining == Some(0) && reset.is_some() && !explicit_secondary && !retry_signaled;
         if response.is_none_or(|r| (500..=599).contains(&r.status) || r.status == 429)
-            || application_limited
+            || (application_limited && !primary_limited)
         {
             self.failures = self.failures.saturating_add(1);
             let seconds = (60_u64 * 2_u64.pow(self.failures.min(5) - 1)).min(900);
@@ -936,23 +978,6 @@ impl LiveState {
         let Some(response) = response else {
             return;
         };
-        let rate = root.as_ref().and_then(|v| v.pointer("/data/rateLimit"));
-        let remaining = response
-            .header("x-ratelimit-remaining")
-            .and_then(|s| s.parse().ok())
-            .or_else(|| {
-                rate.and_then(|r| r.get("remaining"))
-                    .and_then(serde_json::Value::as_u64)
-            });
-        let reset = response
-            .header("x-ratelimit-reset")
-            .and_then(|s| s.parse().ok())
-            .or_else(|| {
-                rate.and_then(|r| r.get("resetAt"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|t| u64::try_from(t.timestamp()).ok())
-            });
         let cost = rate
             .and_then(|r| r.get("cost"))
             .and_then(serde_json::Value::as_u64)
@@ -966,7 +991,7 @@ impl LiveState {
             budget_delay(queries_remaining, reset, now.wall)
         };
         self.graphql_permitted_at = self.graphql_permitted_at.max(after(now.monotonic, delay));
-        let secondary = retry_after(response, now.wall).max(
+        let secondary = retry.max(
             if response.status == 429 || (response.status == 403 && remaining != Some(0)) {
                 Duration::from_secs(60)
             } else {
@@ -974,8 +999,12 @@ impl LiveState {
             },
         );
         self.permitted_at = self.permitted_at.max(after(now.monotonic, secondary));
-        if application_limited && retry_after(response, now.wall).is_zero() {
-            self.waiting = Some(WaitTiming::Unknown);
+        if application_limited && retry.is_zero() {
+            self.waiting = Some(if primary_limited && reset.is_some() {
+                WaitTiming::Known
+            } else {
+                WaitTiming::Unknown
+            });
         }
     }
 

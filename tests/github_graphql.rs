@@ -320,6 +320,56 @@ fn graphql_primary_budget_is_not_mistaken_for_rest_core_budget() {
 }
 
 #[test]
+fn graphql_rate_limited_primary_exhaustion_keeps_rest_dispatchable() {
+    let mut h = H::new(1);
+    let d = h.dispatch();
+    let mut reply =
+        response(json!({"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}));
+    reply
+        .headers
+        .insert("x-ratelimit-remaining".into(), "0".into());
+    reply
+        .headers
+        .insert("x-ratelimit-reset".into(), "1800003600".into());
+    assert!(h.apply(&d, &reply).is_empty());
+    assert!(
+        h.state
+            .debug_summary(h.now)
+            .contains("next_global_delay_ms: 1000")
+    );
+    assert!(
+        h.state
+            .next_collection_request(&h.filters, PollInterval::default(), h.now)
+            .is_none()
+    );
+    h.advance(1);
+    let rest = h
+        .state
+        .next_collection_request(&h.filters, PollInterval::default(), h.now)
+        .expect("healthy REST remains eligible after the shared floor");
+    assert_eq!(
+        rest.resource_context().unwrap().1,
+        ResourceKind::PullRequests
+    );
+    assert!(
+        h.state
+            .batch_branches(&rest, PollInterval::default(), h.now)
+            .is_none()
+    );
+    let until_reset = 1_800_003_601
+        - h.now
+            .wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+    assert!(
+        h.state
+            .debug_summary(h.now)
+            .contains(&format!("next_graphql_delay_ms: {}", until_reset * 1000))
+    );
+}
+
+#[test]
 fn incomplete_graphql_inventory_retries_using_complete_rest_pagination() {
     let mut h = H::new(1);
     let d = h.dispatch();
@@ -380,21 +430,64 @@ fn incomplete_graphql_inventory_retries_using_complete_rest_pagination() {
 
 #[test]
 fn http_200_graphql_throttling_enforces_shared_backoff_without_rest_fallback() {
-    for error in [
-        json!({"type":"RATE_LIMITED","message":"private detail"}),
-        json!({"extensions":{"code":"RATE_LIMITED"},"message":"private detail"}),
-        json!({"message":"You have exceeded a secondary rate limit. private detail"}),
+    for (error, remaining, retry) in [
+        (
+            json!({"type":"RATE_LIMITED","message":"private detail"}),
+            4999,
+            None,
+        ),
+        (
+            json!({"extensions":{"code":"RATE_LIMITED"},"message":"private detail"}),
+            4999,
+            None,
+        ),
+        (
+            json!({"message":"You have exceeded a secondary rate limit. private detail"}),
+            4999,
+            None,
+        ),
+        (
+            json!({"type":"RATE_LIMITED","message":"secondary rate limit. private detail"}),
+            0,
+            None,
+        ),
+        (
+            json!({"type":"RATE_LIMITED","message":"abuse detection. private detail"}),
+            0,
+            None,
+        ),
+        (
+            json!({"type":"RATE_LIMITED","message":"private detail"}),
+            0,
+            Some("120"),
+        ),
+        (
+            json!({"type":"RATE_LIMITED","message":"private detail"}),
+            5,
+            None,
+        ),
     ] {
         let mut h = H::new(2);
         let d = h.dispatch();
         let mut value = payload(&d, SHA);
         value["errors"] = json!([error]);
-        assert!(h.apply(&d, &response(value)).is_empty());
-        assert!(
-            h.state
-                .debug_summary(h.now)
-                .contains("next_global_delay_ms: 60000")
-        );
+        value["data"]["rateLimit"]["cost"] = json!(10);
+        let mut reply = response(value);
+        reply
+            .headers
+            .insert("x-ratelimit-remaining".into(), remaining.to_string());
+        reply
+            .headers
+            .insert("x-ratelimit-reset".into(), "1800000060".into());
+        if let Some(retry) = retry {
+            reply.headers.insert("retry-after".into(), retry.into());
+        }
+        assert!(h.apply(&d, &reply).is_empty());
+        assert!(h.state.debug_summary(h.now).contains(if retry.is_some() {
+            "next_global_delay_ms: 120000"
+        } else {
+            "next_global_delay_ms: 60000"
+        }));
         assert!(!h.state.debug_summary(h.now).contains("private detail"));
         h.advance(2);
         assert!(
@@ -405,6 +498,43 @@ fn http_200_graphql_throttling_enforces_shared_backoff_without_rest_fallback() {
         // Throttling retries GraphQL after the shared wait, not a REST escape hatch.
         let retried = h.dispatch();
         assert_eq!(retried.members.len(), 2);
+    }
+}
+
+#[test]
+fn graphql_primary_classification_requires_reset_and_no_explicit_retry() {
+    for (reset, retry) in [
+        (None, None),
+        (Some("invalid"), None),
+        (Some("1800000060"), Some("0")),
+        (Some("1800000060"), Some("Thu, 01 Jan 1970 00:00:00 GMT")),
+    ] {
+        let mut h = H::new(1);
+        let d = h.dispatch();
+        let mut reply = response(json!({"errors":[{"type":"RATE_LIMITED"}]}));
+        reply
+            .headers
+            .insert("x-ratelimit-remaining".into(), "0".into());
+        if let Some(reset) = reset {
+            reply
+                .headers
+                .insert("x-ratelimit-reset".into(), reset.into());
+        }
+        if let Some(retry) = retry {
+            reply.headers.insert("retry-after".into(), retry.into());
+        }
+        assert!(h.apply(&d, &reply).is_empty());
+        assert!(
+            h.state
+                .debug_summary(h.now)
+                .contains("next_global_delay_ms: 60000")
+        );
+        h.advance(1);
+        assert!(
+            h.state
+                .next_collection_request(&h.filters, PollInterval::default(), h.now)
+                .is_none()
+        );
     }
 }
 

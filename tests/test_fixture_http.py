@@ -188,6 +188,19 @@ class FixtureHttpTests(unittest.TestCase):
                 server = e2e.fixture_http(self.root, {})
                 env = server.__enter__()
                 try:
+                    # Establish a real log before shutdown can abort a handler
+                    # before dispatch (an active deadline alone is not enough).
+                    host, port = env["GH_TICKER_UI_HTTP_ADDR"].split(":")
+                    healthy = http.client.HTTPConnection(host, int(port), timeout=3)
+                    try:
+                        self.assertEqual(self.request(healthy, "GET", "/user")[0], 200)
+                    finally:
+                        healthy.close()
+                    # Do not mistake the healthy request's timer for the drip's.
+                    until = time.monotonic() + 1
+                    while any(t.name == "fixture-http-deadline" for t in threading.enumerate()):
+                        self.assertLess(time.monotonic(), until)
+                        time.sleep(0.01)
                     with self.slow_drip(env, headers):
                         # Wait until the handler and its deadline timer are active.
                         until = time.monotonic() + 1
